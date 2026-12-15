@@ -44,6 +44,19 @@ static const char* jobTypeSuffix(int type)
 	case PROC_MULTIBODY:    return "MULTIBODY";
 	case PROC_MOTIONREFINE: return "MOTIONREFINE";
 	case PROC_CTFREFINE:    return "CTFREFINE";
+	case PROC_DYNAMIGHT:    return "DYNAMIGHT";
+	case PROC_MODELANGELO:  return "MODELANGELO";
+	case PROC_EXTERNAL:     return "EXTERNAL";
+	case PROC_TOMO_IMPORT:  return "TOMO_IMPORT";
+	case PROC_TOMO_SUBTOMO: return "TOMO_SUBTOMO";
+	case PROC_TOMO_CTFREFINE:   return "TOMO_CTFREFINE";
+	case PROC_TOMO_ALIGN:       return "TOMO_ALIGN";
+	case PROC_TOMO_RECONSTRUCT: return "TOMO_RECONSTRUCT";
+	case PROC_TOMO_ALIGN_TILTSERIES:     return "TOMO_ALIGN_TILTSERIES";
+	case PROC_TOMO_RECONSTRUCT_TOMOGRAM: return "TOMO_RECONSTRUCT_TOMOGRAM";
+	case PROC_TOMO_DENOISE_TOMOGRAM:     return "TOMO_DENOISE_TOMOGRAM";
+	case PROC_TOMO_PICK_TOMOGRAM:        return "TOMO_PICK_TOMOGRAM";
+	case PROC_TOMO_SELECT_TILTSERIES:    return "TOMO_SELECT_TILTSERIES";
 	default:                return NULL;
 	}
 }
@@ -61,6 +74,54 @@ static const char* getJobEnv(const char *base, int job_type)
 	}
 	std::string global = std::string("RELION_") + base;
 	return getenv(global.c_str());
+}
+
+// Wall time in minutes from a SLURM time string (minutes, minutes:seconds, hours:minutes:seconds, days-hours,
+// days-hours:minutes, days-hours:minutes:seconds); -1 if it cannot be parsed
+static long slurmTimeToMinutes(std::string t)
+{
+	t.erase(0, t.find_first_not_of(" \t"));
+	t.erase(t.find_last_not_of(" \t") + 1);
+	if (t.empty()) return -1;
+	long days = 0;
+	const size_t dash = t.find('-');
+	bool has_days = (dash != std::string::npos);
+	if (has_days)
+	{
+		const std::string d = t.substr(0, dash);
+		if (d.empty() || d.find_first_not_of("0123456789") != std::string::npos) return -1;
+		days = atol(d.c_str());
+		t = t.substr(dash + 1);
+	}
+	std::vector<long> f;
+	size_t start = 0;
+	while (true)
+	{
+		const size_t c = t.find(':', start);
+		const std::string p = t.substr(start, (c == std::string::npos) ? std::string::npos : c - start);
+		if (p.empty() || p.find_first_not_of("0123456789") != std::string::npos) return -1;
+		f.push_back(atol(p.c_str()));
+		if (c == std::string::npos) break;
+		start = c + 1;
+	}
+	long minutes;
+	if (has_days)
+	{
+		// days-hours[:minutes[:seconds]]
+		if (f.size() > 3) return -1;
+		minutes = days * 1440 + f[0] * 60 + (f.size() > 1 ? f[1] : 0) + (f.size() > 2 && f[2] > 0 ? 1 : 0);
+	}
+	else if (f.size() == 1) minutes = f[0];                                    // minutes
+	else if (f.size() == 2) minutes = f[0] + (f[1] > 0 ? 1 : 0);              // minutes:seconds
+	else if (f.size() == 3) minutes = f[0] * 60 + f[1] + (f[2] > 0 ? 1 : 0);  // hours:minutes:seconds
+	else return -1;
+	return minutes;
+}
+
+static std::string envOr(const char *name, const std::string &fallback)
+{
+	const char *v = getenv(name);
+	return (v != NULL && v[0] != '\0') ? std::string(v) : fallback;
 }
 
 std::vector<Node> getOutputNodesRefine(std::string outputname, std::string jobtype, int iter, int K, int dim, int nr_bodies, bool _is_tomo)
@@ -589,6 +650,106 @@ void RelionJob::write(std::string fn)
 	fh.close();
 }
 
+bool RelionJob::usesGpu()
+{
+	if (type == PROC_MOTIONCORR)
+	{
+		if (joboptions.find("do_own_motioncor") != joboptions.end() && !joboptions["do_own_motioncor"].getBoolean())
+			return true; // UCSF MotionCor2
+		return joboptions.find("do_fast_motioncorr") != joboptions.end() && joboptions["do_fast_motioncorr"].getBoolean();
+	}
+	if (type == PROC_DYNAMIGHT || type == PROC_MODELANGELO)
+		return true;
+	if (joboptions.find("use_gpu") != joboptions.end() && joboptions["use_gpu"].joboption_type == JOBOPTION_BOOLEAN)
+		return joboptions["use_gpu"].getBoolean();
+	// Other jobs with a GPU selection (tomography): GPUs when one is given
+	if (joboptions.find("gpu_ids") != joboptions.end())
+		return joboptions["gpu_ids"].getString() != "";
+	return false;
+}
+
+int RelionJob::submissionGpuCount(std::string &error_message)
+{
+	if (joboptions.find("nr_gpus") == joboptions.end() || !usesGpu())
+		return 0;
+	const int n = ROUND(joboptions["nr_gpus"].getNumber(error_message));
+	if (error_message != "") return 0;
+	return XMIPP_MAX(1, n);
+}
+
+int RelionJob::submissionArrayTasks(std::string &error_message)
+{
+	if (joboptions.find("nr_array") == joboptions.end() || !joboptions["do_queue"].getBoolean())
+		return 1;
+	const int n = ROUND(joboptions["nr_array"].getNumber(error_message));
+	if (error_message != "") return 1;
+	// Topaz training is one process: it runs as a normal job whatever the number of array tasks (set for picking)
+	if (type == PROC_AUTOPICK && joboptions.find("do_topaz") != joboptions.end() && joboptions.find("do_topaz_train") != joboptions.end() &&
+	    joboptions["do_topaz"].getBoolean() && joboptions["do_topaz_train"].getBoolean())
+		return 1;
+	return XMIPP_MAX(1, n);
+}
+
+bool RelionJob::addSlurmArrayArgument(std::string &command, std::string &error_message, const std::string &not_allowed_reason)
+{
+	const int narray = submissionArrayTasks(error_message);
+	if (error_message != "") return false;
+	if (narray <= 1) return true;
+	if (not_allowed_reason != "")
+	{
+		error_message = "ERROR: SLURM array tasks (Running tab): " + not_allowed_reason + " Set the number of array tasks to 1.";
+		return false;
+	}
+	command += " --slurm_array";
+	return true;
+}
+
+std::string RelionJob::submissionQueueName(int ngpu)
+{
+	const std::string queue = joboptions["queuename"].getString();
+	std::string lower = queue;
+	for (size_t i = 0; i < lower.size(); i++) lower[i] = tolower(lower[i]);
+	if (lower != "auto")
+		return queue;
+
+	// Requested wall time: the extra variable given by RELION_QSUB_TIME_EXTRA (e.g. 2 for XXXextra2XXX), or else
+	// the first one whose label mentions "time"
+	long minutes = -1;
+	const char *time_extra = getenv("RELION_QSUB_TIME_EXTRA");
+	if (time_extra != NULL)
+	{
+		const std::string key = std::string("qsub_extra") + time_extra;
+		if (joboptions.find(key) != joboptions.end())
+			minutes = slurmTimeToMinutes(joboptions[key].getString());
+	}
+	else
+	{
+		for (int i = 1; i <= 20; i++)
+		{
+			const std::string key = "qsub_extra" + integerToString(i);
+			if (joboptions.find(key) == joboptions.end()) continue;
+			std::string l = joboptions[key].label;
+			for (size_t j = 0; j < l.size(); j++) l[j] = tolower(l[j]);
+			if (l.find("time") != std::string::npos)
+			{
+				minutes = slurmTimeToMinutes(joboptions[key].getString());
+				break;
+			}
+		}
+	}
+
+	// RELION_QUEUE_AUTO_GPU / RELION_QUEUE_AUTO_CPU: partitions for jobs with and without GPUs;
+	// RELION_QUEUE_AUTO_GPU_SHORT / RELION_QUEUE_AUTO_CPU_SHORT: used instead when the wall time is at most
+	// RELION_QUEUE_AUTO_SHORT_TIME
+	const std::string kind = (ngpu > 0) ? "GPU" : "CPU";
+	const std::string normal = envOr(("RELION_QUEUE_AUTO_" + kind).c_str(), (ngpu > 0) ? "gpu" : "cpu");
+	const std::string shortq = envOr(("RELION_QUEUE_AUTO_" + kind + "_SHORT").c_str(), "");
+	const long short_max = slurmTimeToMinutes(envOr("RELION_QUEUE_AUTO_SHORT_TIME", ""));
+	if (shortq != "" && short_max > 0 && minutes > 0 && minutes <= short_max)
+		return shortq;
+	return normal;
+}
+
 bool RelionJob::saveJobSubmissionScript(std::string newfilename, std::string outputname, std::vector<std::string> commands, std::string &error_message)
 {
 	// Open the standard job submission file
@@ -645,7 +806,14 @@ bool RelionJob::saveJobSubmissionScript(std::string newfilename, std::string out
 		replacing["XXXnameXXX"] = outputname;
 		replacing["XXXerrfileXXX"] = outputname + "run.err";
 		replacing["XXXoutfileXXX"] = outputname + "run.out";
-		replacing["XXXqueueXXX"] = joboptions["queuename"].getString();
+		const int ngpu = submissionGpuCount(error_message);
+		if (error_message != "") return false;
+		const int narray = submissionArrayTasks(error_message);
+		if (error_message != "") return false;
+		replacing["XXXqueueXXX"] = submissionQueueName(ngpu);
+		replacing["XXXgpusXXX"] = integerToString(ngpu);
+		replacing["XXXarrayXXX"] = "0-" + integerToString(std::max(0, narray - 1));
+		replacing["XXXarraytasksXXX"] = integerToString(narray);
 		char *extra_count_text = getenv("RELION_QSUB_EXTRA_COUNT");
 		const char extra_count_val = (extra_count_text ? atoi(extra_count_text) : 2);
 		for (int i=1; i<=extra_count_val; i++)
@@ -659,8 +827,23 @@ bool RelionJob::saveJobSubmissionScript(std::string newfilename, std::string out
 			}
 		}
 
+		std::vector<std::string> outlines;
+		bool template_has_array = false;
+		// Position after the last #SBATCH line of the leading block of comments (where SLURM reads its directives)
+		int sbatch_insert = -1;
+		bool in_header = true;
 		while (getline(fh, line, '\n'))
 		{
+			const bool is_sbatch = (line.compare(0, 7, "#SBATCH") == 0);
+			if (line.find("XXXarrayXXX") != std::string::npos || line.find("XXXarraytasksXXX") != std::string::npos)
+				template_has_array = true;
+			// SLURM directives for GPUs are left out for jobs that do not use GPUs (on some clusters, any --gres=gpu
+			// request, even of 0 GPUs, moves the job to a GPU partition), and those for arrays unless the job is an array
+			if (is_sbatch && ngpu == 0 && line.find("XXXgpusXXX") != std::string::npos)
+				continue;
+			if (is_sbatch && narray <= 1 && (line.find("XXXarrayXXX") != std::string::npos || line.find("XXXarraytasksXXX") != std::string::npos))
+				continue;
+
 			// Replace all entries in the replacing map
 			for (std::map<std::string,std::string>::iterator it=replacing.begin(); it!=replacing.end(); ++it)
 			{
@@ -676,9 +859,18 @@ bool RelionJob::saveJobSubmissionScript(std::string newfilename, std::string out
 				}
 			}
 
+			if (in_header)
+			{
+				const size_t first = line.find_first_not_of(" \t");
+				if (first != std::string::npos && line[first] != '#')
+					in_header = false;
+				else if (is_sbatch)
+					sbatch_insert = outlines.size() + 1;
+			}
+
 			if (line.find("XXXcommandXXX") == std::string::npos)
 			{
-				fo << line << std::endl;;
+				outlines.push_back(line);
 			}
 			else
 			{
@@ -693,17 +885,37 @@ bool RelionJob::saveJobSubmissionScript(std::string newfilename, std::string out
 						std::string from = "XXXcommandXXX";
 						std::string to = commands[icom];
 						line.replace(line.find(from), from.length(), to);
-						fo << line << std::endl;
+						outlines.push_back(line);
 						line = ori_line;
 					}
 					else
 					{
 						// Just add the sequential command
-						fo << commands[icom] << std::endl;
+						outlines.push_back(commands[icom]);
 					}
 				}
 			}
 		}
+
+		// Array jobs with a template that does not mention the array: add the SLURM directives (all tasks append to
+		// the same run.out and run.err)
+		if (narray > 1 && !template_has_array)
+		{
+			if (sbatch_insert < 0)
+			{
+				error_message = "ERROR: running as " + integerToString(narray) + " SLURM array tasks needs a SLURM submission script (with #SBATCH lines): " + fn_qsub;
+				fo.close();
+				fh.close();
+				return false;
+			}
+			std::vector<std::string> add;
+			add.push_back("#SBATCH --array=0-" + integerToString(narray - 1));
+			add.push_back("#SBATCH --open-mode=append");
+			outlines.insert(outlines.begin() + sbatch_insert, add.begin(), add.end());
+		}
+
+		for (size_t i = 0; i < outlines.size(); i++)
+			fo << outlines[i] << std::endl;
 
 		fo << std::endl;
 
@@ -1047,7 +1259,10 @@ the job will be executed locally. Note that only MPI jobs may be sent to a queue
 	}
 
 	// Need the std::string(), as otherwise it will be overloaded and passed as a boolean....
-	joboptions["queuename"] = JobOption("Queue name: ", std::string(default_queue), "Name of the queue to which to submit the job. The default name can be set through the environment variable RELION_QUEUE_NAME. Per-job-type override: RELION_QUEUE_NAME_<JOBTYPE>.");
+	joboptions["queuename"] = JobOption("Queue name: ", std::string(default_queue), "Name of the queue to which to submit the job. The default name can be set through the environment variable RELION_QUEUE_NAME. Per-job-type override: RELION_QUEUE_NAME_<JOBTYPE>.\n\n\
+'auto' chooses the queue from the job's options: RELION_QUEUE_AUTO_GPU (default gpu) for jobs that use GPUs, RELION_QUEUE_AUTO_CPU (default cpu) for the others; \
+if the wall time (the extra variable whose label mentions 'time', or the one given by RELION_QSUB_TIME_EXTRA) is at most RELION_QUEUE_AUTO_SHORT_TIME, \
+RELION_QUEUE_AUTO_GPU_SHORT or RELION_QUEUE_AUTO_CPU_SHORT are used instead (if set), e.g. 'gpushort,gpu'.");
 
 	// Check for environment variable RELION_QSUB_COMMAND (per-job-type: RELION_QSUB_COMMAND_MOTIONCORR, etc.)
 	const char * default_command = getJobEnv("QSUB_COMMAND", type);
@@ -1071,8 +1286,9 @@ Note that the person who installed RELION should have made a custom script for y
 		char * extra_text = getenv((std::string("RELION_QSUB_EXTRA")+i_str).c_str());
 		if (extra_text != NULL)
 		{
-			const std::string query_default=std::string("RELION_QSUB_EXTRA")+i_str+"_DEFAULT";
-			char *extra_default = getenv(query_default.c_str());
+			// Per-job-type override: RELION_QSUB_EXTRA1_DEFAULT_MOTIONCORR, etc.
+			const std::string query_default=std::string("QSUB_EXTRA")+i_str+"_DEFAULT";
+			char *extra_default = (char *)getJobEnv(query_default.c_str(), type);
 			char emptychar[] = "";
 			if (extra_default == NULL)
 			{
@@ -1120,9 +1336,37 @@ Likewise, default values for the extra entries can be set through environment va
 But note that (unlike all other entries in the GUI) the extra values are not remembered from one run to the other.");
 
 	// Check for environment variable RELION_QSUB_TEMPLATE
-	char * my_minimum_dedicated = getenv ("RELION_MINIMUM_DEDICATED");
+	const char * my_minimum_dedicated = getJobEnv("MINIMUM_DEDICATED", type);
 	int minimum_nr_dedicated = (my_minimum_dedicated == NULL) ? DEFAULTMININIMUMDEDICATED : textToInteger(my_minimum_dedicated);
 	joboptions["min_dedicated"] = JobOption("Minimum dedicated cores per node:", minimum_nr_dedicated, 1, 64, 1, "Minimum number of dedicated cores that need to be requested on each node. This is useful to force the queue to fill up entire nodes of a given size. The default can be set through the environment variable RELION_MINIMUM_DEDICATED.");
+
+	// Number of GPUs to request from the queue (XXXgpusXXX in the submission script), for jobs that can use GPUs.
+	// Jobs that do not use GPUs with their current options request none.
+	if (type == PROC_MOTIONCORR || type == PROC_DYNAMIGHT || type == PROC_MODELANGELO ||
+	    joboptions.find("use_gpu") != joboptions.end() || joboptions.find("gpu_ids") != joboptions.end())
+	{
+		const char *nrgpu_text = getJobEnv("QSUB_NRGPU", type);
+		const int nrgpu_val = (nrgpu_text != NULL) ? XMIPP_MAX(1, atoi(nrgpu_text)) : 1;
+		joboptions["nr_gpus"] = JobOption("Number of GPUs (if used):", nrgpu_val, 1, 8, 1, "Number of GPUs to request from the queue \
+(XXXgpusXXX in the submission script). Jobs that do not use GPUs with the options chosen request none, and #SBATCH lines \
+with XXXgpusXXX are then left out of the script. The default can be set through the environment variable RELION_QSUB_NRGPU, \
+or per job type, e.g. RELION_QSUB_NRGPU_REFINE3D.");
+	}
+
+	// SLURM array: motion correction (relion_run_motioncorr_fast), CTF estimation, auto-picking and particle
+	// extraction split the micrographs over independent array tasks
+	if (type == PROC_MOTIONCORR || type == PROC_CTFFIND || type == PROC_AUTOPICK || type == PROC_EXTRACT)
+	{
+		const char *nrarray_text = getJobEnv("QSUB_NRARRAY", type);
+		const int nrarray_val = (nrarray_text != NULL) ? XMIPP_MAX(1, atoi(nrarray_text)) : 1;
+		joboptions["nr_array"] = JobOption("Number of SLURM array tasks:", nrarray_val, 1, 64, 1, "Run the job as this many \
+independent SLURM array tasks (typically one per node), each with the resources above (MPI processes, threads, GPUs, memory, \
+wall time). Each task processes its part of the movies or micrographs; the last task to finish writes the output STAR files \
+and logfile.pdf. A task that is stopped (e.g. wall time) makes the job fail; continuing it processes the rest. \
+Motion correction needs the fast GPU version for this; topaz training always runs as one job. #SBATCH --array and \
+--open-mode=append are added to the SLURM submission script (unless it uses XXXarrayXXX itself). 1 = no array. \
+The default can be set through the environment variable RELION_QSUB_NRARRAY, or per job type, e.g. RELION_QSUB_NRARRAY_EXTRACT.");
+	}
 
 	// Need the std::string(), as otherwise it will be overloaded and passed as a boolean....
 	joboptions["other_args"] = JobOption("Additional arguments:", std::string(""), "In this box command-line arguments may be provided that are not generated by the GUI. \
@@ -1135,6 +1379,32 @@ To print a list of possible options, run the corresponding program from the comm
 	for ( it = joboptions.begin(); it != joboptions.end(); it++ )
 	{
 		(it->second).variable = it->first;
+	}
+
+	// Defaults of any job option through the environment: RELION_OPTION_<variable> for every job type that has this
+	// option, RELION_OPTION_<variable>_<JOBTYPE> for one job type (e.g. RELION_OPTION_use_gpu=Yes,
+	// RELION_OPTION_nr_pool_REFINE3D=10). The variable names are those of the job.star files (_rlnJobOptionVariable).
+	const char *type_suffix = jobTypeSuffix(type);
+	for ( it = joboptions.begin(); it != joboptions.end(); it++ )
+	{
+		const std::string base = "RELION_OPTION_" + it->first;
+		const char *val = NULL;
+		if (type_suffix != NULL)
+			val = getenv((base + "_" + type_suffix).c_str());
+		if (val == NULL)
+			val = getenv(base.c_str());
+		if (val == NULL)
+			continue;
+		std::string v(val);
+		if ((it->second).joboption_type == JOBOPTION_BOOLEAN)
+		{
+			std::string l = v;
+			for (size_t j = 0; j < l.size(); j++) l[j] = tolower(l[j]);
+			if (l == "yes" || l == "true" || l == "1" || l == "y") v = "Yes";
+			else if (l == "no" || l == "false" || l == "0" || l == "n") v = "No";
+		}
+		(it->second).value = v;
+		(it->second).default_value = v;
 	}
 }
 
@@ -1551,6 +1821,13 @@ Whichever program you use, 'Motion Refinement' is highly recommended to get the 
 	joboptions["gpu_ids"] = JobOption("Which GPUs to use:", std::string("0"), "Provide a list of which GPUs (0,1,2,3, etc) to use. MPI-processes are separated by ':'. For example, to place one rank on device 0 and one rank on device 1, provide '0:1'.\n\
 Note that multiple MotionCor2 processes should not share a GPU; otherwise, it can lead to crash or broken outputs (e.g. black images) .");
     joboptions["other_motioncor2_args"] = JobOption("Other MOTIONCOR2 arguments", std::string(""), "Additional arguments that need to be passed to MOTIONCOR2.");
+	const char *use_fast_mc_input = getenv("RELION_USE_FAST_MOTIONCORR");
+	bool use_fast_mc_default = (use_fast_mc_input == NULL) ? false : textToBool(use_fast_mc_input);
+	joboptions["do_fast_motioncorr"] = JobOption("Use fast GPU motion correction?", use_fast_mc_default, "If set to Yes (together with RELION's own implementation), \
+the binaries relion_run_motioncorr_fast / relion_run_motioncorr_fast_mpi run the same algorithm on the GPU, with the same arguments and output files (micrographs, power spectra, logs and motion models for Bayesian polishing). \
+Movies are read with several parallel streams while the GPU processes earlier movies. Reading the movies is usually the limit: one MPI process per node (or per GPU) with a few threads is enough; \
+use several nodes to go faster. GPUs are assigned to MPI processes in turn; use --gpu in the additional arguments to choose them. \
+The default can be set through the environment variable RELION_USE_FAST_MOTIONCORR.");
 
 	// Dose-weight
 	if (!is_tomo) joboptions["do_dose_weighting"] = JobOption("Do dose-weighting?", true ,"If set to Yes, the averaged micrographs will be dose-weighted.");
@@ -1572,10 +1849,14 @@ bool RelionJob::getCommandsMotioncorrJob(std::string &outputname, std::vector<st
 	initialisePipeline(outputname, job_counter);
 
 	std::string command;
-	if (joboptions["nr_mpi"].getNumber(error_message) > 1)
-		command="`which relion_run_motioncorr_mpi`";
-	else
-		command="`which relion_run_motioncorr`";
+	{
+		const bool fast_mc = joboptions["do_own_motioncor"].getBoolean() && joboptions.count("do_fast_motioncorr") && joboptions["do_fast_motioncorr"].getBoolean();
+		const std::string mc_bin = fast_mc ? "relion_run_motioncorr_fast" : "relion_run_motioncorr";
+		if (joboptions["nr_mpi"].getNumber(error_message) > 1)
+			command="`which " + mc_bin + "_mpi`";
+		else
+			command="`which " + mc_bin + "`";
+	}
 	if (error_message != "") return false;
 
 	// I/O
@@ -1740,6 +2021,22 @@ bool RelionJob::getCommandsMotioncorrJob(std::string &outputname, std::vector<st
 	if (is_continue)
 		command += " --only_do_unfinished ";
 
+	// SLURM array: every task corrects its part of the movies (relion_run_motioncorr_fast only)
+	{
+		const int narray = submissionArrayTasks(error_message);
+		if (error_message != "") return false;
+		if (narray > 1)
+		{
+			const bool fast_mc = joboptions["do_own_motioncor"].getBoolean() && joboptions.count("do_fast_motioncorr") && joboptions["do_fast_motioncorr"].getBoolean();
+			if (!fast_mc || is_tomo)
+			{
+				error_message = "ERROR: SLURM array tasks (Running tab) need the fast GPU motion correction of single-particle movies (Motion tab). Set the number of array tasks to 1 otherwise.";
+				return false;
+			}
+			command += " --slurm_array";
+		}
+	}
+
 	// Other arguments
 	command += " " + joboptions["other_args"].getString();
 
@@ -1890,6 +2187,9 @@ bool RelionJob::getCommandsCtffindJob(std::string &outputname, std::vector<std::
 
 	if (is_continue)
 		command += " --only_do_unfinished ";
+
+	// SLURM array: every task estimates the CTFs of its part of the micrographs
+	if (!addSlurmArrayArgument(command, error_message)) return false;
 
 	// Other arguments
 	command += " " + joboptions["other_args"].getString();
@@ -2573,6 +2873,10 @@ bool RelionJob::getCommandsAutopickJob(std::string &outputname, std::vector<std:
 		}
 	}
 
+	// SLURM array: every task picks its part of the micrographs (topaz training always runs as one job, see
+	// submissionArrayTasks)
+	if (!addSlurmArrayArgument(command, error_message)) return false;
+
 	// Other arguments
 	command += " " + joboptions["other_args"].getString();
 
@@ -2785,6 +3089,8 @@ bool RelionJob::getCommandsExtractJob(std::string &outputname, std::vector<std::
 	if (is_continue)
 		command += " --only_do_unfinished ";
 
+	// SLURM array: every task extracts from its part of the micrographs
+	if (!addSlurmArrayArgument(command, error_message)) return false;
 
 	// Other arguments for extraction
 	command += " " + joboptions["other_args"].getString();
@@ -3282,6 +3588,11 @@ This will affect the time it takes between the progress-bar in the expectation s
 
 	joboptions["use_gpu"] = JobOption("Use GPU acceleration?", false, "If set to Yes, the job will try to use GPU acceleration.");
 	joboptions["gpu_ids"] = JobOption("Which GPUs to use:", std::string(""), "This argument is not necessary. If left empty, the job itself will try to allocate available GPU resources. You can override the default allocation by providing a list of which GPUs (0,1,2,3, etc) to use. MPI-processes are separated by ':', threads by ','. For example: '0,0:1,1:0,0:1,1'");
+	const char *use_fast_input = getenv("RELION_USE_FAST_REFINE");
+	bool use_fast_default = (use_fast_input == NULL) ? false : textToBool(use_fast_input);
+	joboptions["do_fast_refine"] = JobOption("Use fast refine binary?", use_fast_default, "If set to Yes, the optimised binaries relion_refine_fast / relion_refine_fast_mpi will be used instead of relion_refine / relion_refine_mpi. \
+They accept exactly the same arguments and write the same output files, but use a re-designed (batched, GEMM-based) GPU expectation step and GPU reconstruction where possible, for both the EM and the VDAM (gradient) algorithms. Options that are not supported by the fast code paths automatically fall back to the standard RELION algorithms. \
+The default can be set through the environment variable RELION_USE_FAST_REFINE.");
 }
 
 bool RelionJob::getCommandsClass2DJob(std::string &outputname, std::vector<std::string> &commands,
@@ -3291,10 +3602,13 @@ bool RelionJob::getCommandsClass2DJob(std::string &outputname, std::vector<std::
 	initialisePipeline(outputname, job_counter);
 	std::string command;
 
-	if (joboptions["nr_mpi"].getNumber(error_message) > 1)
-		command="`which relion_refine_mpi`";
-	else
-		command="`which relion_refine`";
+	{
+		std::string refine_bin = (joboptions.count("do_fast_refine") && joboptions["do_fast_refine"].getBoolean()) ? "relion_refine_fast" : "relion_refine";
+		if (joboptions["nr_mpi"].getNumber(error_message) > 1)
+			command="`which " + refine_bin + "_mpi`";
+		else
+			command="`which " + refine_bin + "`";
+	}
 	if (error_message != "") return false;
 
 	FileName fn_run = "run";
@@ -3966,6 +4280,11 @@ This will affect the time it takes between the progress-bar in the expectation s
 
 	joboptions["use_gpu"] = JobOption("Use GPU acceleration?", false, "If set to Yes, the job will try to use GPU acceleration.");
 	joboptions["gpu_ids"] = JobOption("Which GPUs to use:", std::string(""), "This argument is not necessary. If left empty, the job itself will try to allocate available GPU resources. You can override the default allocation by providing a list of which GPUs (0,1,2,3, etc) to use. MPI-processes are separated by ':', threads by ','.  For example: '0,0:1,1:0,0:1,1'");
+	const char *use_fast_input = getenv("RELION_USE_FAST_REFINE");
+	bool use_fast_default = (use_fast_input == NULL) ? false : textToBool(use_fast_input);
+	joboptions["do_fast_refine"] = JobOption("Use fast refine binary?", use_fast_default, "If set to Yes, the optimised binaries relion_refine_fast / relion_refine_fast_mpi will be used instead of relion_refine / relion_refine_mpi. \
+They accept exactly the same arguments and write the same output files, but use a re-designed (batched, GEMM-based) GPU expectation step and GPU reconstruction where possible. Options that are not supported by the fast code paths automatically fall back to the standard RELION algorithms. \
+The default can be set through the environment variable RELION_USE_FAST_REFINE.");
 }
 
 bool RelionJob::getCommandsClass3DJob(std::string &outputname, std::vector<std::string> &commands,
@@ -3975,10 +4294,13 @@ bool RelionJob::getCommandsClass3DJob(std::string &outputname, std::vector<std::
 	initialisePipeline(outputname, job_counter);
 	std::string command;
 
-	if (joboptions["nr_mpi"].getNumber(error_message) > 1)
-		command="`which relion_refine_mpi`";
-	else
-		command="`which relion_refine`";
+	{
+		std::string refine_bin = (joboptions["do_fast_refine"].getBoolean()) ? "relion_refine_fast" : "relion_refine";
+		if (joboptions["nr_mpi"].getNumber(error_message) > 1)
+			command="`which " + refine_bin + "_mpi`";
+		else
+			command="`which " + refine_bin + "`";
+	}
 	if (error_message != "") return false;
 
 	FileName fn_run = "run";
@@ -4457,6 +4779,11 @@ All MPI salves will then read in the combined results. This reduces heavy load o
 This will affect the time it takes between the progress-bar in the expectation step reaching its end (the mouse gets to the cheese) and the start of the ensuing maximisation step. It will depend on your system setup which is most efficient.");
 	joboptions["use_gpu"] = JobOption("Use GPU acceleration?", false, "If set to Yes, the job will try to use GPU acceleration.");
 	joboptions["gpu_ids"] = JobOption("Which GPUs to use:", std::string(""), "This argument is not necessary. If left empty, the job itself will try to allocate available GPU resources. You can override the default allocation by providing a list of which GPUs (0,1,2,3, etc) to use. MPI-processes are separated by ':', threads by ','.  For example: '0,0:1,1:0,0:1,1'");
+	const char *use_fast_input = getenv("RELION_USE_FAST_REFINE");
+	bool use_fast_default = (use_fast_input == NULL) ? false : textToBool(use_fast_input);
+	joboptions["do_fast_refine"] = JobOption("Use fast refine binary?", use_fast_default, "If set to Yes, the optimised binaries relion_refine_fast / relion_refine_fast_mpi will be used instead of relion_refine / relion_refine_mpi. \
+They accept exactly the same arguments and write the same output files, but use a re-designed (batched, GEMM-based) GPU expectation step and GPU reconstruction where possible. Options that are not supported by the fast code paths automatically fall back to the standard RELION algorithms. \
+The default can be set through the environment variable RELION_USE_FAST_REFINE.");
 }
 
 bool RelionJob::getCommandsAutorefineJob(std::string &outputname, std::vector<std::string> &commands,
@@ -4466,10 +4793,13 @@ bool RelionJob::getCommandsAutorefineJob(std::string &outputname, std::vector<st
 	initialisePipeline(outputname, job_counter);
 	std::string command;
 
-	if (joboptions["nr_mpi"].getNumber(error_message) > 1)
-		command="`which relion_refine_mpi`";
-	else
-		command="`which relion_refine`";
+	{
+		std::string refine_bin = (joboptions["do_fast_refine"].getBoolean()) ? "relion_refine_fast" : "relion_refine";
+		if (joboptions["nr_mpi"].getNumber(error_message) > 1)
+			command="`which " + refine_bin + "_mpi`";
+		else
+			command="`which " + refine_bin + "`";
+	}
 	if (error_message != "") return false;
 
 	FileName fn_run = "run";

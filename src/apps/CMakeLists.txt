@@ -230,6 +230,18 @@ if(NOT MKLFFT)
 	endif()
 endif(NOT MKLFFT)
 
+# relion_refine_fast: optional multi-threaded FFTW (double) for the leader's solvent-corrected FSC.
+# Only used when the fast binaries are run; nothing changes for the other programs.
+if(NOT MKLFFT AND NOT BUILD_OWN_FFTW AND _FFTW_DOUBLE)
+	get_filename_component(_FFTW_DOUBLE_DIR ${_FFTW_DOUBLE} DIRECTORY)
+	find_library(FFTW_DOUBLE_THREADS_LIB NAMES fftw3_threads HINTS ${_FFTW_DOUBLE_DIR} NO_DEFAULT_PATH)
+	if(FFTW_DOUBLE_THREADS_LIB)
+		message(STATUS "relion_refine_fast: using threaded FFTW ${FFTW_DOUBLE_THREADS_LIB}")
+		target_link_libraries(relion_lib PUBLIC ${FFTW_DOUBLE_THREADS_LIB})
+		target_compile_definitions(relion_lib PUBLIC RELION_FAST_FFTW_THREADS)
+	endif()
+endif()
+
 if(GUI)
 	include_directories("${FLTK_INCLUDE_DIR}")
 	target_link_libraries(relion_gui_lib PUBLIC relion_lib ${FLTK_LIBRARIES})
@@ -277,7 +289,7 @@ if (CUDAToolkit_FOUND)
 	endif()
 
 	target_link_libraries(relion_lib PUBLIC relion_gpu_util relion_jaz_gpu_util)
-	target_link_libraries(relion_lib PUBLIC CUDA::cudart CUDA::cufft CUDA::curand)
+	target_link_libraries(relion_lib PUBLIC CUDA::cudart CUDA::cufft CUDA::curand CUDA::cublas)
 
 elseif (HIP_FOUND)
 	file(GLOB REL_HIP_SRC "${CMAKE_SOURCE_DIR}/src/acc/hip/*.cpp" "${CMAKE_SOURCE_DIR}/src/acc/hip/hip_kernels/*.cpp" )

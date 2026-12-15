@@ -163,6 +163,13 @@ void getFourierTransformsAndCtfs(long int part_id,
                                                                                                       op.pointer_dir_nonzeroprior, op.directions_prior, op.pointer_psi_nonzeroprior, op.psi_prior,
                                                                                                       do_local_angular_searches, prior_psi_flip_ratio);
         }
+        else if (baseMLO->fast_mode)
+        {
+            // relion_refine_fast: same selection, using cached direction vectors
+            baseMLO->sampling.selectOrientationsWithNonZeroPriorProbabilityFast(prior_rot, prior_tilt, prior_psi,
+                                                                            sqrt(baseMLO->mymodel.sigma2_rot), sqrt(baseMLO->mymodel.sigma2_tilt), sqrt(baseMLO->mymodel.sigma2_psi),
+                                                                            op.pointer_dir_nonzeroprior, op.directions_prior, op.pointer_psi_nonzeroprior, op.psi_prior);
+        }
         else
         {
             baseMLO->sampling.selectOrientationsWithNonZeroPriorProbability(prior_rot, prior_tilt, prior_psi,
@@ -243,9 +250,14 @@ void getFourierTransformsAndCtfs(long int part_id,
     Image<RFLOAT> img, rec_img;
     if (!baseMLO->mydata.getImageNameOnScratch(part_id, fn_img))
     {
-        std::istringstream split(baseMLO->exp_fn_img);
-        for (int i = 0; i <= op.metadata_offset; i++)
-            getline(split, fn_img);
+        if (baseMLO->fast_mode && op.metadata_offset < baseMLO->fast_fn_imgs.size())
+            fn_img = baseMLO->fast_fn_imgs[op.metadata_offset];   // relion_refine_fast: names split once per batch
+        else
+        {
+            std::istringstream split(baseMLO->exp_fn_img);
+            for (int i = 0; i <= op.metadata_offset; i++)
+                getline(split, fn_img);
+        }
     }
     sp.current_img = fn_img;
 

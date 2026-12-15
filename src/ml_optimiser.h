@@ -465,6 +465,26 @@ public:
 	bool do_gpu;
 	bool anticipate_oom;
 
+	// Fast mode: only ever set to true by the relion_refine_fast(_mpi) binaries.
+	// When false (relion_refine / relion_refine_mpi), none of the fast code paths are used.
+	bool fast_mode = false;
+	// Opaque pointer to the per-rank fast-path state (see src/acc/acc_fast_expectation_impl.h)
+	void *fastEngine = NULL;
+	// Incremented at the start of every expectation step in fast mode (cache key for per-iteration GPU data)
+	long fast_iteration_counter = 0;
+	int fast_reported_iter = -1;
+	// Print fast-mode messages from this rank (MPI follower 1, or the single process)
+	int fast_verb = 0;
+	// GPU memory (bytes) to keep outside RELION's custom allocator for the fast engine
+	// relion_refine_fast: GPU BackProjector::reconstruct when possible (falls back to the CPU code)
+	void fastReconstruct(BackProjector &bp, MultidimArray<RFLOAT> &vol_out, int max_iter_preweight, bool do_map,
+			const MultidimArray<RFLOAT> &tau2, RFLOAT tau2_fudge = 1, RFLOAT normalise = 1, int minres_map = -1);
+	bool fast_recon_warned = false;
+	size_t fastGpuReserveBytes(size_t free_bytes);
+	size_t fast_gpu_reserve_bytes = 0;
+	// Per-batch image names (split once from exp_fn_img), only filled in fast mode
+	std::vector<FileName> fast_fn_imgs;
+
 	// Use SYCL resources
 	bool do_sycl;
 	bool do_sycl_levelzero;
@@ -1205,6 +1225,8 @@ public:
 	// Calculate expected error in orientational assignments
 	// Based on comparing projections of the model and see how many degrees apart gives rise to difference of power > 3*sigma^ of the noise
 	void calculateExpectedAngularErrors(long int my_first_part_id, long int my_last_part_id);
+	// relion_refine_fast: same result, particles processed by nr_threads threads
+	void calculateExpectedAngularErrorsParallel(long int my_first_part_id, long int my_last_part_id);
 
 	// Adjust angular sampling based on the expected angular accuracies for auto-refine procedure
 	void updateAngularSampling(bool verb = true);

@@ -9,3 +9,6 @@ external
 .project
 Debug
 *.pyc
+
+# Python caches (numba cache of scripts/relion_topaz_fast_nms.py)
+__pycache__/

@@ -58,7 +58,22 @@ void MotioncorrRunnerMpi::run()
 		barstep = XMIPP_MAX(1, my_nr_micrographs / 60);
 	}
 
-	for (long int imic = my_first_micrograph; imic <= my_last_micrograph; imic++)
+	std::string why_not_fast;
+	const bool use_fast = fast_mode && fastSupported(why_not_fast);
+	if (fast_mode && !use_fast && verb > 0)
+		std::cout << " relion_run_motioncorr_fast: using the standard code because " << why_not_fast << std::endl;
+	if (use_fast)
+	{
+		MPI_Comm local;
+		MPI_Comm_split_type(MPI_COMM_WORLD, MPI_COMM_TYPE_SHARED, node->rank, MPI_INFO_NULL, &local);
+		MPI_Comm_rank(local, &fast_local_rank);
+		MPI_Comm_size(local, &fast_local_size);
+		MPI_Comm_free(&local);
+	}
+	if (use_fast && my_nr_micrographs > 0)
+		runFast(my_first_micrograph, my_last_micrograph, node->rank);
+
+	for (long int imic = my_first_micrograph; imic <= my_last_micrograph && !use_fast; imic++)
 	{
 		if (verb > 0 && imic % barstep == 0)
 			progress_bar(imic);
@@ -91,6 +106,20 @@ void MotioncorrRunnerMpi::run()
 		progress_bar(my_nr_micrographs);
 
 	MPI_Barrier(MPI_COMM_WORLD);
+
+	// SLURM array: the leader of the last task to finish writes the output files (and RELION_JOB_EXIT_SUCCESS)
+	if (slurm_array.active)
+	{
+		if (node->isLeader() && arrayTaskFinished(fn_micrographs.size()))
+		{
+			verb = 1;
+			generateLogFilePDFAndWriteStarFiles();
+			slurm_array.cleanup();
+		}
+		if (!node->isLeader())
+			slurm_array.followerDone(); // only the leader reports the end of the job
+		return;
+	}
 
 	// Only the leader writes the joined result file
 	if (node->isLeader())

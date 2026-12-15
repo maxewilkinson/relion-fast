@@ -1,0 +1,506 @@
+# relion_refine_fast and relion_run_motioncorr_fast
+
+This branch adds two sets of optimised binaries; the standard binaries are not changed.
+
+* `relion_refine_fast(_mpi)`: 3D auto-refine, 3D classification and 2D classification (EM and VDAM).
+* `relion_run_motioncorr_fast(_mpi)`: RELION's own motion correction on the GPU (see
+  [relion_run_motioncorr_fast](#relion_run_motioncorr_fast)), with SLURM arrays over several nodes.
+
+It also adds GUI defaults per job type and one SLURM template for all jobs (see
+[Cluster set-up](#cluster-set-up-gui-defaults-and-slurm-submission)).
+
+`relion_refine_fast` and `relion_refine_fast_mpi` are drop-in replacements for `relion_refine` and
+`relion_refine_mpi`. They take the same command-line arguments, read and write the same files, and
+implement the same algorithm. The GPU expectation step has been redesigned around batched matrix
+multiplications, and the reconstruction (M-step) runs on the GPU. The standard binaries are not
+changed: all new code is only reachable when the `fast` binaries run.
+
+Iterations or options that the fast code does not handle fall back to the standard RELION code
+automatically, one iteration at a time.
+
+## Using it
+
+* Command line: replace `relion_refine_mpi` by `relion_refine_fast_mpi` (or `relion_refine` by
+  `relion_refine_fast`). Nothing else changes.
+* GUI: *3D auto-refine*, *3D classification* and *2D classification* have a new option on the Compute tab,
+  **Use fast refine binary?** Its default can be set with the environment variable
+  `RELION_USE_FAST_REFINE=true`.
+* Each iteration, rank 1 prints one line saying whether the fast path is used, and one line
+  with wall times:
+
+  ```
+  relion_refine_fast: iteration 7 uses the batched GPU expectation step
+  relion_refine_fast: iteration 7 wall times (rank 1): expectation= ... s, combine+symmetrise= ... s, maximization= ... s, FSC/write/other= ... s
+  ```
+
+## What is different inside
+
+Expectation step (per batch of 2048 particles per MPI rank):
+
+1. **Image preparation** (`fastBatchedPrep`). Integer translation, norm correction, soft
+   masking, centring, FFT, windowing and power spectra are done for a whole chunk of particles at
+   once with a batched cuFFT, instead of dozens of small CUDA calls per particle. CTFs are still
+   computed on the CPU with RELION's own code.
+2. **Coarse pass**. Each iteration, all coarse reference projections are computed once (texture
+   interpolation identical to RELION). For a batch, the squared differences of all particles
+   against all orientations and translations are then two TF32 GEMMs. Significance thresholding
+   (the cumulative-weight cut at `adaptive_fraction`) is exact: a 3-pass radix select replaces
+   RELION's sort.
+3. **Fine pass and weighted sums**, using one of two routes per particle:
+   * *Dense route* (broad posteriors). The fine pass is a GEMM against a bank of fine
+     projections. Weighted images are accumulated per orientation across all particles ("slice
+     bank") and backprojected once at the end of the iteration.
+   * *Subset route* (peaked posteriors, and all local searches). Each particle gets its own list
+     of fine orientations (children of its significant coarse samples), with per-particle GEMMs
+     and direct backprojection.
+
+   Both routes compute exactly the statistics of RELION's `storeWeightedSums`: wdiff2 (sigma2
+   noise), norm and scale corrections, offsets, pdf_direction, metadata, and so on.
+4. **Local searches** (auto-refine after `--auto_local_healpix_order`) use per-particle
+   orientation lists for the coarse pass as well.
+5. **Cross-correlation first iteration** (`--firstiter_cc`) is supported.
+
+   Backprojection of the subset route aggregates each particle's slices in a shared-memory hash table (4x4 pixel
+   tiles) before adding them to the 3D arrays. For broad posteriors, the dense route's slice banks are accumulated
+   once per iteration instead of once per batch.
+6. **Per-particle host work**: images are read with all threads; orientation priors use cached direction vectors and
+   an exact dot-product pre-filter; RELION's accuracy estimation runs on all threads (results identical).
+
+Maximization step and per-iteration overheads:
+
+* `BackProjector::reconstruct` runs on the GPU in double precision (cuFFT). This covers both the default
+  `skip_gridding` branch and the iterative gridding branch, for the regularised maps, the unregularised half-maps and
+  the final half-maps. If the GPU reconstruction is not possible (for example, not enough memory), the CPU code is used.
+* The solvent-corrected FSC (`--solvent_correct_fsc`) is computed on the GPU of the first follower, instead of on the
+  CPU of the leader. The random phases come from RELION's own random stream, in the same order.
+* If a threaded FFTW library is found at build time (`libfftw3_threads`), the MPI leader uses threads for its
+  remaining FFT work.
+
+## Numerical equivalence
+
+The fast binaries are meant to give the same answer as the standard ones, not an approximation of
+it.
+
+* Squared differences come from TF32 tensor-core GEMMs with FP32 accumulation; the decomposition
+  is `|X - A P|^2 = |X|^2 - 2 Re<X, A P> + |A P|^2`. Set `RELION_FAST_TF32=0` to use full FP32
+  GEMMs.
+* Weights, significance thresholds, and all accumulated statistics follow RELION's definitions,
+  including the order of the hidden variables.
+* The GPU reconstruction tabulates every radius-dependent factor on the host with the same
+  expressions as the CPU code. Per-voxel arithmetic avoids FMA contraction so it matches the host
+  code, and RELION's complex-by-scalar division semantics are reproduced.
+
+Validation compared continuation runs (`--continue` from the same `_optimiser.star`) of the standard and fast
+binaries. Every type of iteration was tested: cross-correlation first iteration, global searches (dense and subset
+routes), local searches, the final combined-halves iteration, and 3D classification (K=3).
+
+| test | orientations equal (< 1 deg) | other |
+|---|---|---|
+| local search (20k, healpix 6) | 100% | LL identical; half-map corr 0.999999; FSC identical |
+| final iteration (20k, Nyquist) | 100% | final map corr 0.99994; FSC difference < 0.001; same resolution |
+| 3D classification K=3 (5k) | 99.9% | 99.96% same class; class distributions to 1e-4; map corr 0.999999 |
+| CC first iteration (20k) | 99.9% | half-map corr 0.99997 |
+
+Two complete, independent auto-refinements (standard vs fast, same input and random seed) reach the same final
+resolution (3.09 A, FSC=0.143 at 3.043 A and FSC=0.5 at 3.502 A). The FSC between their final maps is > 0.9 to 2.5 A,
+and the median orientation difference is 0.39 deg. (RELION's own GPU code is not deterministic, because of GPU atomic
+additions, so independent runs are not expected to be bit-identical.)
+
+## Benchmarks
+
+Cas9 dataset (box 256, 0.725 A/pixel), random 20,000-particle subset. 3D auto-refine (`--firstiter_cc --ini_high 20
+--healpix_order 2 --auto_local_healpix_order 4 --offset_range 5 --offset_step 2 --solvent_correct_fsc
+--low_resol_join_halves 40 --pad 2`), 3 MPI ranks x 6 threads, 1 x A100 80GB PCIe, particles on local SSD:
+
+| | wall time | final resolution | FSC=0.143 / FSC=0.5 |
+|---|---|---|---|
+| relion_refine_mpi | 3542 s (59 min) | 3.09 A | 3.04 A / 3.50 A |
+| relion_refine_fast_mpi | 333 s (5.6 min) | 3.09 A | 3.04 A / 3.50 A |
+
+Full dataset (154,377 particles, same settings, same hardware):
+
+| | wall time | final resolution | log-likelihood |
+|---|---|---|---|
+| relion_refine_mpi | 21983 s (6.1 h) | 2.729 A | 4.968360e10 |
+| relion_refine_fast_mpi | 1860 s (31 min) | 2.729 A | 4.968360e10 |
+
+Speed-up of single iterations (same starting point, both binaries):
+
+| iteration | relion_refine_mpi | relion_refine_fast_mpi |
+|---|---|---|
+| global search, healpix 2 + oversampling (iteration 3) | 720-800 s | 14 s |
+| 3D classification K=3, global search (5k particles) | 212 s | 9 s |
+| late local searches + final iteration (3 iterations) | 397 s | 88 s |
+
+The global-search iterations gain most (> 20x): they are dominated by the coarse and fine passes, which are now
+GEMMs. Local searches and the final iteration gain about 5x: there, the remaining cost is mostly backprojection
+(atomic additions into the 3D arrays, the same work as in RELION) and the per-iteration overheads (reconstruction,
+FSC, writing files: about 2 s per iteration).
+
+Known remaining inefficiency: on large datasets, the first iteration at a finer healpix order can have thousands of
+particles with very broad posteriors. Their slice banks are backprojected in several flushes (`RELION_FAST_DENSE_DEFER_GB`,
+default 6 GB of GPU memory per rank). In the 154k run this iteration took 230 s, compared with 50-90 s for its
+neighbours.
+
+### 2D classification (EM and VDAM)
+
+2D classification uses the same engine: reference projections become the 2D class averages, all classes are
+handled in one GEMM per batch, and the scale-correction sums of every class are computed with class-masked GEMMs.
+The gradient (VDAM) algorithm, `--grad`, is supported: the pseudo half-sets of the gradient are kept as separate
+slice banks and the residual backprojection (SD - SW * P) is done on the GPU.
+
+50,000 particles (box 120, 2.175 A/px), K=200, settings of the GUI defaults (EM: 25 iterations, MPI 3 x 6 threads;
+VDAM: 200 mini-batch iterations, 1 process x 18 threads), 1 x A100:
+
+| | relion_refine(_mpi) | relion_refine_fast(_mpi) |
+|---|---|---|
+| EM, one iteration (same starting point) | 172 s | 23 s |
+| EM, complete run (25 iterations) | 3888 s | 612 s |
+| VDAM, one mini-batch iteration | 12-14 s | 2.6-3 s |
+| VDAM, final (all-particle) iteration | 214 s | 20 s |
+| VDAM, complete run (200 iterations) | 1434 s | 268 s |
+
+The complete runs end in equivalent states (independent runs of 2D classification do not give identical classes):
+EM 31 / 35 classes with more than 0.5% of the particles (standard / fast), median estimated resolution of the 50
+largest classes 15.35 A in both, mean Pmax 0.414 / 0.410; VDAM 76 / 71 classes, 27.6 / 29.0 A, Pmax 0.344 / 0.338.
+(The log-likelihoods of the two runs are not comparable: they jump with the current resolution, i.e. the number of
+Fourier pixels used, which fluctuates between 8 and 10.5 A in both runs.)
+
+Validation (continuations of both binaries from the same checkpoint):
+
+| test | same class | same class and psi < 1 deg | other |
+|---|---|---|---|
+| EM, one iteration | 99.82% | 99.76% | same log-likelihood; class distributions to 3e-5; class averages corr >= 0.999994 |
+| VDAM, 4 mini-batch iterations + final iteration | 99.55% | 99.39% | log-likelihood 6.014010e8 vs 6.014014e8; class averages corr >= 0.99999 |
+
+## Fallbacks (iterations that use the standard code)
+
+Multi-body refinement, helical refinement, subtomogram averaging, no `--gpu`, skip-align/rotate,
+local angular searches with more than one class, SOM / seed generation iterations, reconstruct
+images, optics groups with different box or pixel sizes, and anisotropic magnification. In these
+cases the run behaves exactly like `relion_refine`.
+
+Fixed in December 2026: 3D classification with several classes could stop with "CUDA error: invalid configuration
+argument" (more than 65535 orientations put in the y dimension of a kernel launch grid; now in x).
+
+## Environment variables (all optional)
+
+| variable | default | meaning |
+|---|---|---|
+| `RELION_USE_FAST_REFINE` | false | default of the GUI option |
+| `RELION_FAST_BATCH` | 2048 | particles per batch (per MPI rank) |
+| `RELION_FAST_TF32` | 1 | 0 = use FP32 GEMMs |
+| `RELION_FAST_GPU_RESERVE_GB` | 75% of free, max 64 | GPU memory kept for the fast engine |
+| `RELION_FAST_LOCAL` | 1 | 0 = local-search iterations use the standard code |
+| `RELION_FAST_CC` | 1 | 0 = cross-correlation iteration uses the standard code |
+| `RELION_FAST_BATCHED_PREP` | 1 | 0 = per-particle image preparation (RELION's own code) |
+| `RELION_FAST_GPU_RECONSTRUCT` | 1 | 0 = CPU reconstruction |
+| `RELION_FAST_GPU_FSC` | 1 | 0 = solvent-corrected FSC on the leader's CPU (as in RELION) |
+| `RELION_FAST_DENSE_DEFER` | 1 | 0 = backproject dense-route slice banks once per batch |
+| `RELION_FAST_DENSE_DEFER_GB` | 6 | GPU memory used to collect broad-posterior particles before backprojecting |
+| `RELION_FAST_BP_HASH` | 1 | 0 = plain atomic backprojection in the subset route |
+| `RELION_FAST_VERBOSE` | 0 | 1 = print detailed timings and route statistics |
+
+## Code map
+
+| file | contents |
+|---|---|
+| `src/apps/refine_fast.cpp`, `src/apps/refine_fast_mpi.cpp` | the binaries (set `MlOptimiser::fast_mode`) |
+| `src/acc/acc_fast_expectation_impl.h` | fast expectation engine (`FastRefine::Engine`) |
+| `src/acc/cuda/cuda_kernels/fast_kernels.cuh` | its CUDA kernels |
+| `src/acc/cuda/cuda_fast_reconstruct.cuh` | GPU `BackProjector::reconstruct` |
+| `src/acc/cuda/cuda_fast_expectation.h` | plain C++ interface used by `ml_optimiser(_mpi).cpp` |
+
+Hooks in `ml_optimiser.cpp` and `ml_optimiser_mpi.cpp` are all guarded by `fast_mode`.
+
+# relion_run_motioncorr_fast
+
+`relion_run_motioncorr_fast` and `relion_run_motioncorr_fast_mpi` run RELION's own motion correction
+(`--use_own`, the MotionCor2-like algorithm of `MotioncorrRunner::executeOwnMotionCorrection`) on the GPU. They take
+the same arguments and write the same files: dose-weighted (and optionally non-dose-weighted) micrographs, power
+spectra for CTFFIND, logs, shift plots, `corrected_micrographs.star`, `logfile.pdf`, and the per-movie motion model
+STAR files that Bayesian polishing reads.
+
+## Using it
+
+* Command line: replace `relion_run_motioncorr(_mpi)` by `relion_run_motioncorr_fast(_mpi)`.
+* GUI: *Motion correction*, Motion tab, **Use fast GPU motion correction?** (with *Use RELION's own implementation?*
+  = Yes). Default through `RELION_USE_FAST_MOTIONCORR=true`.
+* Resources: reading the movies is the limit. One MPI process per node (or per GPU) with 4-8 threads is enough;
+  more nodes give more read bandwidth. If several MPI processes share a GPU, they take turns on it (node-local
+  lock per GPU) and free its memory between movies, so any number of processes fits, but it is not faster.
+  GPUs are given to the MPI processes of a node in turn; `--gpu 0:1:...` chooses them.
+* GPU memory: about 12-16 GB per process for 4K EER movies (56 frames).
+* Movies are read from where they are (for example through the usual symlink to the microscope storage). Copying them
+  first is not needed.
+* Several nodes: SLURM array tasks (independent single-node jobs) rather than MPI across nodes, which did not start
+  reliably on our cluster (lost ORTE daemons, srun CPU binding errors). In the GUI: Running tab, **Number of SLURM
+  array tasks** (see [Cluster set-up](#cluster-set-up-gui-defaults-and-slurm-submission)). On the command line:
+  `--slurm_array` inside an array job, e.g. `sbatch --array=0-3 ... relion_run_motioncorr_fast ... --slurm_array`.
+  Each task corrects one contiguous part of the movie list (the same part when a job is continued); the last task
+  to finish writes `corrected_micrographs.star` and `logfile.pdf` and reports the end of the job to the pipeline.
+  If a task is stopped (wall-time limit, `scancel`), the job is marked as failed; continuing it corrects the movies
+  that are left.
+* If no GPU can be used (no GPU, or the CUDA driver fails), the fast binaries stop with an error rather than running
+  the CPU code, which is about 100 times slower. `RELION_FAST_MOTIONCORR=0` runs the CPU code on purpose.
+
+## What it does
+
+Per MPI process, three stages run at the same time:
+
+1. Reader threads read whole movie files into pinned memory, several files at a time with two streams each. On the
+   NFS mount of the microscope storage this gave 1.2-1.8 GB/s per node, against 0.4 GB/s for one file at a time.
+2. The GPU stage processes one movie:
+   * EER (TIFF or BigTIFF) is parsed in memory; RELION's EER decoder is reproduced on the GPU. The 7-bit RLE stream is
+     decoded in parallel: every 2048-bit chunk of a frame is decoded from each possible entry bit offset, a short pass
+     per frame chains the chunks, and the electrons are summed per detector row in shared memory. The rendered frames
+     are bit-identical to RELION's.
+   * Other formats (MRC, TIFF) are decoded by the reader threads with RELION's own readers and kept as 8- or 16-bit
+     integers when that is exact (counting detectors), which reduces the transfer to the GPU.
+   * Gain, hot-pixel detection (mean + 6 sigma of the unaligned sum) and replacement, forward FFTs (cuFFT, batched),
+     the power spectrum for CTF estimation, global alignment (`alignPatch`: cropped CCFs, parabolic sub-pixel peak,
+     iterations until RMSD < 0.5 px), all 5 x 5 patches aligned in one batch, the 18-parameter polynomial motion
+     model with RELION's acceptance checks, dose weighting, and the real-space interpolated sum.
+   * Iterations work on the cropped Fourier block that the CCF uses; the total shift is applied to the full frames
+     once (RELION shifts the full frames in every iteration; the result is the same up to rounding).
+3. Two writer threads write the micrograph (float16 if requested), power spectrum, log, model STAR file and shift plot.
+
+At the end, the per-movie STAR files are read with many threads and `logfile.pdf` is made in one Ghostscript pass at
+the same time as `batch.pdf` (RELION concatenates the PDFs twice, which takes minutes for thousands of movies).
+
+## Numerical equivalence
+
+The algorithm and its parameters are RELION's. Differences come from floating-point rounding (cuFFT instead of FFTW)
+and from the random choice of replacement values for hot pixels. Note that RELION's own result is not reproducible
+either: two runs of the standard binary on the same movie differ because hot pixels are replaced by `rand()` in
+OpenMP threads, and the patch alignment of single EER fractions (about 1.5 e/A^2 per frame) is chaotic. The CCF has a
+large constant offset, so sub-pixel peak positions are sensitive to rounding, and patches near the 0.5 px tolerance
+converge or not at random. With `--skip_defect` the standard binary is deterministic. There, in the first global iteration of a test
+movie, the fast binary found the same integer CCF peak for 54 of 56 frames (the other two have near-equal peaks) with
+a median sub-pixel difference of 0.013 px; the final global trajectories differed by 0.17 px rms, almost all of it in two of the last
+frames.
+
+Movies with more dose per frame are well conditioned, and there the two implementations agree almost exactly. K3 TIFF
+movies (5760 x 4092, 40 frames, 6 x 4 patches, gao_bas21 settings, `--skip_defect`): micrographs correlate at 0.9999984
+(FRC 1.0000 at all resolutions), global shifts agree within 0.002 px, power spectra within 2e-7.
+
+The test that matters is downstream. 1500 movies of session 1 of ug27_ty16_wt_1xrna were motion-corrected with the fast
+binary (settings of MotionCorr/job002). The 231,405 particles of Refine3D/job074 on these micrographs were
+re-extracted unbinned (box 240, 0.725 A/px) from both the job002 micrographs and the fast ones, with the same
+coordinates, and reconstructed with the job074 orientations (relion_reconstruct, C2, mask of MaskCreate/job038):
+
+| micrographs | FSC = 0.5 | FSC = 0.143 | FSC (corrected) at 4.46 A / 3.95 A |
+|---|---|---|---|
+| standard (MotionCorr/job002) | 4.46 A | 3.87 A | 0.4390 / 0.1604 |
+| relion_run_motioncorr_fast | 4.46 A | 3.87 A | 0.4425 / 0.1615 |
+
+The orientations were refined against the standard micrographs, so any bias favours them.
+
+Per-movie motion of 1800 job067 movies, corrected with the fast binary on H200, A40 and H100 GPUs, against job067
+(`rlnAccumMotionTotal`): median 25.6 / 24.5 / 23.7 A for both, median absolute difference 0.05 A. 2-3% of the movies
+differ by more than 5 A; these are the movies on which RELION's alignment also fails (totals of hundreds to thousands
+of A, in job067 as well).
+
+## Benchmarks
+
+Falcon 4i EER movies (4096 x 4096, 900 fractions grouped by 16 = 56 frames, 557 MB each), read over NFS from the
+microscope storage; job067 settings (5 x 5 patches, B-factor 150, dose weighting, power spectra, float16).
+
+| | movies | wall time | per movie |
+|---|---|---|---|
+| MotionCorr/job067, relion_run_motioncorr_mpi, 12 x 5 threads, 1 node | 8123 | 13.3 h (+ 8 min for logfile.pdf) | 5.9 s |
+| relion_run_motioncorr_fast, 1 process, 1 x A100 | 200 | 62 s | 0.31 s |
+| relion_run_motioncorr_fast, 1 process, 1 x A100 | 1500 | 544 s (+ 70 s, old PDF code) | 0.36 s |
+| relion_run_motioncorr_fast, 1 x H200 (compute node, 12 cores), with 2 other nodes reading at the same time | 600 | 264 s | 0.44 s |
+| relion_run_motioncorr_fast, 1 x H100 (compute node, 12 cores), same time | 600 | 264 s | 0.44 s |
+| relion_run_motioncorr_fast, 1 x A40 (compute node, 12 cores), same time | 600 | 417 s | 0.70 s |
+
+K3 TIFF movies (5760 x 4092, 40 frames, LZW, 160 MB), 1 x A100: relion_run_motioncorr (6 threads) 23 s/movie for
+3 movies, relion_run_motioncorr_fast (18 cores) 0.72 s/movie for 24 movies. Here the TIFF decompression on the CPU is the limit (the GPU
+part takes 0.36 s); more cores make it faster.
+
+The last three rows were one SLURM job array (one single-node job per part of the movie list). The three nodes read
+3.3 GB/s together from the microscope storage; the H100 and H200 nodes 1.27 GB/s each, within the range measured
+for one node alone (1.2-1.8 GB/s), so more nodes do give more throughput. On H100 and H200 the reading was still the limit; the A40 was limited by the GPU (0.67 s/movie of GPU
+work). At 0.44 s per movie per node, the 8123 movies of job067 take about 1 h on one GPU node, or 15 min on four.
+
+GPU time per movie (A100): EER transfer and decoding 0.06 s, patches 0.065 s, sums 0.04 s, dose weighting 0.02 s,
+FFTs 0.04 s, global alignment 0.012 s; 0.25-0.3 s in total. The rest of the time is spent waiting for the files.
+
+## Environment variables (motion correction)
+
+| variable | default | meaning |
+|---|---|---|
+| `RELION_USE_FAST_MOTIONCORR` | false | default of the GUI option |
+| `RELION_FAST_MOTIONCORR` | 1 | 0 = use the standard code (in the fast binaries) |
+| `RELION_FAST_MC_READERS` | 4 | movie files read at the same time per process |
+| `RELION_FAST_MC_READ_STREAMS` | 2 | parallel read streams per file |
+| `RELION_FAST_MC_PREFETCH` | 2 | extra movies kept in memory ahead of the GPU |
+| `RELION_FAST_MC_WRITERS` | 2 | writer threads per process |
+| `RELION_FAST_MC_GPU_LOCK` | 1 | 0 = processes sharing a GPU do not take turns |
+| `RELION_FAST_VERBOSE` | 0 | 1 = per-movie and per-stage timings |
+
+## Not supported (the standard code is used)
+
+Defect files (`--defect_file`), `--even_odd_split`, tilt series (tomography), and RELION built without CUDA.
+(Without a usable GPU, the fast binaries stop with an error; see above.) EER
+movies must be 4096 or 2048 pixels square (as in RELION); `--eer_upsampling 3` is not supported.
+
+## Code map (motion correction)
+
+| file | contents |
+|---|---|
+| `src/apps/run_motioncorr_fast.cpp`, `src/apps/run_motioncorr_fast_mpi.cpp` | the binaries (set `MotioncorrRunner::fast_mode`) |
+| `src/motioncorr_runner_fast.cpp` | reader / GPU / writer pipeline, in-memory EER parsing, motion model (host) |
+| `src/acc/cuda/cuda_motioncorr_fast.cu`, `.h` | GPU engine (`FastMCEngine`): EER decoding, alignment, dose weighting, sums |
+
+# Particle extraction (relion_preprocess) and Topaz picking (relion_autopick)
+
+These are changes to the standard programs; their output files are the same as before (checked byte for byte for the
+particle stacks, and line by line for the STAR files, against RELION 5.0.1).
+
+## Particle extraction
+
+* **Particle stacks are written in one go.** RELION appended the particles of a micrograph to their stack one by one,
+  each time reading the stack header, taking a file lock, rewriting the header and appending (about 2 opens and 2
+  lock calls per particle). On our network file systems that made extraction about twice as slow as needed, and
+  more MPI processes slowed each other down. The stack is now written to node-local storage (`$TMPDIR` or `/tmp`)
+  with the same code, and copied to the job directory with one sequential write
+  (`RELION_EXTRACT_LOCAL_STAGING=0` writes directly, as before).
+* **More MPI processes are used.** `relion_preprocess_mpi --max_mpi_nodes` (processes above it did nothing) was 8,
+  to protect the disks from the per-particle writes; it is now 64.
+* **Re-extraction no longer scans all particles for every micrograph** (the particles of `--reextract_data_star` are
+  grouped by micrograph once). Before, this took about 1.4 s per micrograph per process for 2.7 M particles: a
+  re-extraction of 1.16 M particles took 7.8 h with 4 processes.
+* **Bug fix (re-extraction):** particles without origin offsets (e.g. never refined) re-extracted at another pixel
+  size got uninitialised values (or those of the previous particle) as rlnOriginX/YAngst; they are 0 now.
+
+Benchmarks (Falcon 4i micrographs 4096 x 4096 float16, 362 particles per micrograph, box 240 rescaled to 120, float16,
+output on /data1, CPU nodes):
+
+| | RELION 5.0.1 | now |
+|---|---|---|
+| 40 micrographs, 1 process | 41.4 s | 22.0 s |
+| 1000 micrographs, 8 processes (one node) | 131 s | 70 s |
+| 1000 micrographs, 16 / 32 processes (one node) | (8 used) | 41 s / 28 s |
+| re-extraction from 2.7 M particles, 40 micrographs, 1 process (incl. ~25 s reading the STAR file) | 80.6 s | 47.5 s |
+
+## Topaz picking
+
+Upstream RELION 5 runs `topaz extract` once per micrograph, which starts python, imports torch and loads the model
+every time (about 5 s per micrograph). `relion_autopick` now gives topaz up to 100 micrographs per call
+(`RELION_TOPAZ_BATCH=<n>`; 1 = one call per micrograph as before), and writes the coordinates after each call.
+Same picks (coordinates and scores identical). Filament picking still uses one call per micrograph.
+
+`scripts/relion_python_topaz_github` runs Topaz as released on GitHub (v0.3.21, unmodified checkout) with RELION's
+python environment; `relion_env.sh` makes it the default "Topaz executable". Profiling `topaz extract` showed that 95 %
+of its time is the non-maximum suppression (`topaz.algorithms.non_maximum_suppression`), a python loop over every
+pixel of the score map above the threshold, about 0.8 s per micrograph; the CNN on the GPU takes about 0.05 s. The
+wrapper replaces this one function at run time by the same algorithm compiled with numba
+(`scripts/relion_topaz_fast_nms.py`: same sort order, neighbourhood, clipping and data types). The Topaz checkout is
+not modified. Output files identical: 100 micrographs, 154437 picks, `cmp`; and 300 random score maps with many ties,
+radii 0-24 and several thresholds. `RELION_TOPAZ_FAST_NMS=0` runs Topaz unchanged.
+
+Benchmarks (default general model, threshold -6):
+
+| 100 micrographs | time |
+|---|---|
+| one topaz call per micrograph (upstream RELION), 1 process, L40S | 5.5 s per micrograph |
+| one call per process, 1 process, L40S | 99.7 s (Topaz 0.3.18 and 0.3.21 alike) |
+| one call per process, 4 processes sharing the GPU, L40S | 36.6 s |
+| (a locally modified Topaz, 1 process / 8 processes, L40S) | 91 s / 53 s; 99.0 % of the picks of the original |
+| `topaz extract` alone on the 100 downscaled micrographs, H200: original / compiled NMS | 78.6 s / 10.0 s (incl. 2.6 s python start) |
+
+| 300 micrographs, whole AutoPick job (incl. RELION's preprocessing), 4 processes, one L40S, compiled NMS | time |
+|---|---|
+| one job | 75 s |
+| 2 array tasks (same GPU, one after the other) | 41 s + 43 s; picks identical to one job |
+
+Topaz scores depend slightly on the GPU model (cuDNN): the same micrographs picked on an H200 NVL and on an L40S give
+scores differing by up to 0.008 and a few different picks near the threshold. On one GPU, the results are identical
+whatever the batching or array tasks.
+
+# Cluster set-up (GUI defaults and SLURM submission)
+
+The GUI can give every job type resources that suit it on the cluster, so that most jobs are submitted without
+touching the Running tab, and one SLURM template serves all job types. Files: `scripts/mskcc/relion_env.sh` (sourced
+from `~/.bashrc`; see [README_MSKCC.md](README_MSKCC.md)) and `scripts/relion_slurm.sh` (the template).
+
+## Nodes without GPUs
+
+CMake copies the CUDA runtime libraries (cudart, cufft, curand, cublas, cublasLt; about 830 MB) into `lib/cuda` of
+the build directory, and every binary looks there first (RPATH `$ORIGIN/../lib/cuda`). The GUI and all programs that
+do not use a GPU therefore also run on nodes without CUDA (on our cluster: the CPU and interactive nodes have no
+`/usr/local/cuda`; before, every RELION binary stopped with `error while loading shared libraries:
+libcudart.so.12`). Programs that use a GPU still need a node with a GPU and its driver. CMake option:
+`-DBUNDLE_CUDA_RUNTIME=OFF` to switch this off. Tested on a CPU node: relion_reconstruct, relion_postprocess,
+relion_image_handler, relion_particle_symmetry_expand, relion_star_handler, relion_star_printtable, the GUI and
+relion_display (up to opening the display), and the --help of the other programs.
+
+## Defaults per job type (environment variables)
+
+| variable | meaning |
+|---|---|
+| `RELION_<SETTING>` | default for all job types |
+| `RELION_<SETTING>_<JOBTYPE>` | default for one job type: `MOTIONCORR`, `CTFFIND`, `AUTOPICK`, `EXTRACT`, `CLASS2D`, `INIMODEL`, `CLASS3D`, `REFINE3D`, `MULTIBODY`, `MOTIONREFINE` (Polish), `CTFREFINE`, `SUBTRACT`, `POST`, `RESMAP` (LocalRes), `MASKCREATE`, `CLASSSELECT`, `JOINSTAR`, `IMPORT`, `MANUALPICK`, `DYNAMIGHT`, `MODELANGELO`, `EXTERNAL`, `TOMO_...` |
+| `RELION_OPTION_<variable>[_<JOBTYPE>]` | default of any job option, by its variable name in `job.star` (`_rlnJobOptionVariable`), e.g. `RELION_OPTION_use_gpu_REFINE3D=Yes` (Yes/No, true/false, 1/0 for switches) |
+
+`<SETTING>` is one of `QSUB_NRMPI`, `QSUB_NRTHREADS`, `QSUB_NRGPU`, `QSUB_NRARRAY`, `QUEUE_USE`, `QUEUE_NAME`,
+`QSUB_COMMAND`, `QSUB_TEMPLATE`, `QSUB_EXTRA<n>_DEFAULT`, `MINIMUM_DEDICATED`. Job settings saved in a project with
+*Save job settings* take precedence, as do the settings of an existing job that is selected in the GUI.
+
+## GPUs, partition and arrays
+
+New fields and template variables:
+
+| GUI (Running tab) | template | |
+|---|---|---|
+| Number of GPUs (if used) | `XXXgpusXXX` | GPUs to request; 0 if the job does not use GPUs with the options chosen (e.g. AutoPick with LoG, *Use GPU acceleration* = No). `#SBATCH` lines with `XXXgpusXXX` are then left out: on our cluster any `--gres=gpu` request, even `gpu:0`, moves a job to the gpu partition. |
+| Queue name `auto` | `XXXqueueXXX` | `RELION_QUEUE_AUTO_GPU` or `RELION_QUEUE_AUTO_CPU` (default gpu, cpu) depending on the GPUs; `RELION_QUEUE_AUTO_GPU_SHORT` / `_CPU_SHORT` (e.g. `gpushort,gpu`) if the wall time is at most `RELION_QUEUE_AUTO_SHORT_TIME`. The wall time is the extra field whose label mentions "time" (or `RELION_QSUB_TIME_EXTRA=<n>`). Jobs that fit the 2-h short partitions usually start much sooner (SLURM estimate for a 1-GPU job: 13:00 in gpushort,gpu against 18:40 in gpu). |
+| Number of SLURM array tasks (Motion correction, CTF estimation, Auto-picking, Particle extraction) | `XXXarrayXXX` (`0-<n-1>`), `XXXarraytasksXXX` | The job runs as n independent array tasks with the resources of the Running tab each (e.g. 4 tasks x 16 MPI processes). Templates without `XXXarrayXXX` get `#SBATCH --array=0-<n-1>` and `#SBATCH --open-mode=append` added after their `#SBATCH` lines; lines with `XXXarrayXXX` are left out for jobs that are not arrays. Motion correction needs the fast GPU version; not for topaz training. |
+
+Array tasks (`--slurm_array`, `src/slurm_array.h`): task k of n processes the k-th contiguous part of the input
+micrographs; when its part is done, it writes `<job>/.slurm_array_<id>/task<k>.done`. The task that finds all markers
+(and claims the output with an exclusively created file, so that exactly one does) writes the joined output files
+(corrected_micrographs.star, micrographs_ctf.star, autopick.star, particles.star, logfile.pdf) and reports the end of
+the job to the pipeline; the other tasks end without RELION_JOB_EXIT_* files. A task that stops early never writes its
+marker: the template marks the job as failed, and continuing it processes only what is missing
+(`--only_do_unfinished`); the markers of the stopped run are removed when the continued job finishes.
+
+The template (`scripts/relion_slurm.sh`) also handles jobs that SLURM stops: at the wall-time limit or on
+`scancel`, SLURM sends SIGTERM only to the batch script and kills everything 30 s later, so the script runs RELION in
+its own process group and passes the signal on; if the command ends with an error and RELION wrote no
+`RELION_JOB_EXIT_*` file (wall time, memory limit, crash), the script writes `RELION_JOB_EXIT_FAILURE`, so that the
+GUI shows the job as failed instead of running.
+
+Tasks of an array append to the same `run.out` and `run.err` from different nodes; on our file systems, lines
+written by two nodes at the same moment can be lost, so the task that writes the output files also prints one line
+per task (node, movies, time). The progress bar is that of the first task.
+
+Tested through the pipeline (relion_pipeliner, same code as the GUI): motion correction as 3 array tasks (3 L40S
+nodes in gpushort, started together; the last task wrote the output files and the job finished normally), 3D
+classification with 3 MPI processes x 5 threads on one H200 (gpushort).
+
+## Defaults for our cluster (`scripts/mskcc/relion_env.sh`)
+
+GPU nodes have 4 GPUs and 56-64 cores (or 8 GPUs and 64-128 cores), so a 1-GPU job with at most 14 cores and
+240 GB leaves room for three others on the node. All MPI processes run on one node.
+
+| job | MPI x threads | GPUs | memory | wall time | partition |
+|---|---|---|---|---|---|
+| Motion correction (fast) | 1 x 12, 4 array tasks | 1 per task | 48G | 2:00:00 | gpushort,gpu |
+| CTF estimation | 16 x 1, 2 array tasks | - | 32G | 1:00:00 | cpushort,cpu |
+| Auto-picking | 4 x 1, 4 array tasks | 1 per task (topaz, templates), 0 (LoG) | 64G | 2:00:00 | gpushort,gpu / cpushort,cpu |
+| Extraction | 16, 4 array tasks | - | 64G | 2:00:00 | cpushort,cpu |
+| 2D classification (VDAM), initial model | 1 x 12 | 1 | 64G | 12:00:00 | gpu |
+| 3D classification, 3D auto-refine | 3 x 5 | 1 | 128G | 1-00:00:00 | gpu |
+| Multi-body | 3 x 5 | 1 | 128G | 2-00:00:00 | gpu |
+| Polishing | 8 x 6 | - | 256G | 1-00:00:00 | cpu |
+| CTF refinement | 3 x 12 | - | 64G | 12:00:00 | cpu |
+| Import, manual picking, selection, join, mask creation, post-processing | run where the GUI runs | | | | |
+
+Fast binaries and *Use GPU acceleration* are on by default. The motion-correction and refinement values come from
+the benchmarks above (motion correction is limited by reading the movies, about 1.3 GB/s per node; 3D refinement
+and classification use one GPU well with two worker processes). The values for polishing and CTF refinement were
+not benchmarked.
+

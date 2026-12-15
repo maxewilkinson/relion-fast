@@ -88,9 +88,16 @@ void CtffindRunnerMpi::run()
 
 	MPI_Barrier(MPI_COMM_WORLD);
 
-	// Only the leader writes the joined result file
+	// Only the leader writes the joined result file (SLURM array: only the last task to finish)
 	if (node->isLeader())
 	{
-		joinCtffindResults();
+		if (!slurm_array.active || slurm_array.taskFinished(fn_micrographs.size(), "micrographs", fn_out + "micrographs_ctf.star and logfile.pdf"))
+		{
+			if (slurm_array.active) verb = 1;
+			joinCtffindResults();
+			slurm_array.cleanup();
+		}
 	}
+	else
+		slurm_array.followerDone();
 }

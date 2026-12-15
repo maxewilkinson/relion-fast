@@ -86,6 +86,12 @@ void AutoPickerMpi::run()
 		barstep = XMIPP_MAX(1, my_nr_micrographs / 60);
 	}
 
+	if (useTopazBatches())
+	{
+		autoPickTopazBatches(my_first_micrograph, my_last_micrograph, node->rank);
+		return;
+	}
+
 	FileName fn_olddir="";
 	for (long int imic = my_first_micrograph; imic <= my_last_micrograph; imic++)
 	{

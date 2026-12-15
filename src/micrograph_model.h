@@ -138,6 +138,10 @@ public:
 	int getEERUpsampling() const;
 	int getEERGrouping() const;
 
+	// relion_run_motioncorr_fast: set up for a movie whose header was already parsed (no file access)
+	void setMovieFromHeader(FileName fnMovie, FileName fnGain, RFLOAT binning, int eer_upsampling, int eer_grouping,
+	                        int width, int height, int n_frames);
+
 private:
 	int width, height, n_frames;
 	RFLOAT binning;

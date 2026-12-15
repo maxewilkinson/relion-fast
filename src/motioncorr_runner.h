@@ -21,6 +21,7 @@
 #ifndef MOTIONCORR_RUNNER_H_
 #define MOTIONCORR_RUNNER_H_
 
+#include "src/slurm_array.h"
 #include <glob.h>
 #include <vector>
 #include <string>
@@ -208,6 +209,23 @@ public:
 
 	// Check if fn_defect is Serial EM's defect file
 	static bool detectSerialEMDefectText(FileName fn_defect);
+
+	// relion_run_motioncorr_fast(_mpi): GPU implementation of our own motion correction (motioncorr_runner_fast.cpp).
+	// Set only by the fast binaries; the standard binaries never reach the fast code.
+	bool fast_mode = false;
+	// MPI ranks on this node and this rank's index among them (set by MotioncorrRunnerMpi)
+	int fast_local_rank = 0, fast_local_size = 1;
+	// SLURM array (--slurm_array, fast binaries only): this task corrects its part of the input movies
+	bool do_slurm_array = false;
+	SlurmArray slurm_array;
+	// Index in the input list of each movie in fn_micrographs (per-movie values such as the pre-exposure)
+	std::vector<long int> process_input_index;
+	// Called by the leader of each array task when it has finished its movies: true for the one task that then
+	// writes the joint STAR file and logfile.pdf (fn_micrographs is then the list of the movies of all tasks)
+	bool arrayTaskFinished(long int nr_done);
+	bool fastSupported(std::string &why);
+	// Process micrographs [first, last] with prefetching I/O and the GPU engine. rank is used to choose the GPU.
+	void runFast(long int first, long int last, int rank);
 
 private:
 	// shiftx, shifty is relative to the (real space) image size

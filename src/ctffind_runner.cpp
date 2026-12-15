@@ -37,6 +37,7 @@ void CtffindRunner::read(int argc, char **argv, int rank)
 	do_only_join_results = parser.checkOption("--only_make_star", "Don't estimate any CTFs, only join all logfile results in a STAR file");
 	continue_old = parser.checkOption("--only_do_unfinished", "Only estimate CTFs for those micrographs for which there is not yet a logfile with Final values.");
 	do_at_most = textToInteger(parser.getOption("--do_at_most", "Only process up to this number of (unprocessed) micrographs.", "-1"));
+	do_slurm_array = parser.checkOption("--slurm_array", "Run as one task of a SLURM job array: estimate the CTFs of this task's part of the micrographs; the last task to finish writes the output files");
 	// Use a smaller squared part of the micrograph to estimate CTF (e.g. to avoid film labels...)
 	ctf_win =  textToInteger(parser.getOption("--ctfWin", "Size (in pixels) of a centered, squared window to use for CTF-estimation", "-1"));
 
@@ -266,10 +267,15 @@ void CtffindRunner::initialise(bool is_leader)
 	fn_micrographs_ctf.clear();
 
 	bool warned = false;
+	slurm_array.initialise(do_slurm_array, fn_out, verb);
 	for (long int imic = 0; imic < fn_mic_given_all.size(); imic++)
 	{
 		bool ignore_this = false;
 		bool process_this = true;
+
+		// SLURM array: only this task's part of the micrographs (all of them go into the output files)
+		if (slurm_array.active && !slurm_array.inBlock(imic, fn_mic_given_all.size()))
+			process_this = false;
 
 		if (continue_old)
 		{
@@ -348,7 +354,12 @@ void CtffindRunner::initialise(bool is_leader)
 	if (is_ctffind4 && ctf_win > 0 && do_movie_thon_rings)
 		REPORT_ERROR("CtffindRunner::initialise ERROR: You cannot use a --ctfWin operation on movies.");
 
-	if (verb > 0)
+	if (slurm_array.active && is_leader)
+	{
+		if (slurm_array.task == 0 || verb > 0) slurm_array.printBlock(fn_mic_given_all.size(), fn_micrographs.size(), "micrographs");
+		if (slurm_array.task > 0) verb = 0; // progress of the first task only
+	}
+	else if (verb > 0)
 	{
         std::cout << " Using CTFFIND executable in: " << fn_ctffind_exe << std::endl;
 		std::cout << " to estimate CTF parameters for the following micrographs: " << std::endl;
@@ -407,7 +418,15 @@ void CtffindRunner::run()
 			progress_bar(fn_micrographs.size());
 	}
 
+	// SLURM array: the last task to finish writes the output files
+	if (slurm_array.active)
+	{
+		if (!slurm_array.taskFinished(fn_micrographs.size(), "micrographs", fn_out + "micrographs_ctf.star and logfile.pdf"))
+			return;
+		verb = 1;
+	}
 	joinCtffindResults();
+	slurm_array.cleanup();
 }
 
 void CtffindRunner::joinCtffindResults()

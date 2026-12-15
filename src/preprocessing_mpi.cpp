@@ -28,7 +28,9 @@ void PreprocessingMpi::read(int argc, char **argv)
 	Preprocessing::read(argc, argv, node->rank);
 
 	int mpi_section = parser.addSection("MPI options");
-	max_mpi_nodes =textToInteger(parser.getOption("--max_mpi_nodes", "Limit the number of effective MPI nodes to protect from too heavy disk I/O (thus ignoring larger values from mpirun)", "8"));
+	// (default was 8: particles were appended to their stacks one by one, with a file lock each, which stalled network
+	// file systems with many processes; stacks are now written in one go, see Preprocessing::copyStagedStack)
+	max_mpi_nodes =textToInteger(parser.getOption("--max_mpi_nodes", "Limit the number of effective MPI nodes to protect from too heavy disk I/O (thus ignoring larger values from mpirun)", "64"));
 
 	// Don't put any output to screen for mpi followers
 	verb = (node->isLeader()) ? 1 : 0;
@@ -46,11 +48,15 @@ void PreprocessingMpi::runExtractParticles()
 	if (node->rank < max_mpi_nodes)
 	{
 
-		// Each node until max_mpi_nodes does part of the work
+		// Each node until max_mpi_nodes does part of the work (SLURM array: of this task's part of the micrographs)
 		long int nr_mics = MDmics.numberOfObjects();
+		long int block_first, block_last;
+		slurm_array.block(nr_mics, block_first, block_last);
 		long int my_first_mic, my_last_mic;
 		int my_nr_nodes = XMIPP_MIN(max_mpi_nodes, node->size);
-		divide_equally(nr_mics, my_nr_nodes, node->rank, my_first_mic, my_last_mic);
+		divide_equally(block_last - block_first + 1, my_nr_nodes, node->rank, my_first_mic, my_last_mic);
+		my_first_mic += block_first;
+		my_last_mic += block_first;
 		my_nr_mics = my_last_mic - my_first_mic + 1;
 		//std::cerr << " rank= " << node->rank << " my_first_mic= "<<my_first_mic<< " mylastmic= "<< my_last_mic<< " max_mpi_nodes= "<<max_mpi_nodes<<std::endl;
 
@@ -94,8 +100,8 @@ void PreprocessingMpi::runExtractParticles()
 					fn_olddir = fn_dir;
 				}
 
-				if (verb > 0 && imic % barstep == 0)
-					progress_bar(imic);
+				if (verb > 0 && (imic - my_first_mic) % barstep == 0)
+					progress_bar(imic - my_first_mic);
 
 				extractParticlesFromFieldOfView(fn_mic, imic);
 			}
@@ -110,8 +116,19 @@ void PreprocessingMpi::runExtractParticles()
 	{
 		if (verb > 0)
 			progress_bar(my_nr_mics);
-		Preprocessing::joinAllStarFiles();
+		// SLURM array: only the last task to finish joins the STAR files
+		long block_first, block_last;
+		slurm_array.block(MDmics.numberOfObjects(), block_first, block_last);
+		if (!slurm_array.active || slurm_array.taskFinished(block_last - block_first + 1, "micrographs",
+				fn_part_star + (fn_pick_star != "" ? " and " + fn_pick_star : "")))
+		{
+			if (slurm_array.active) verb = 1;
+			Preprocessing::joinAllStarFiles();
+			slurm_array.cleanup();
+		}
 	}
+	else
+		slurm_array.followerDone();
 }
 
 void PreprocessingMpi::run()

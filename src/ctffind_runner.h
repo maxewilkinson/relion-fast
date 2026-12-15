@@ -31,6 +31,7 @@
 #include <src/image.h>
 #include <src/time.h>
 #include <src/jaz/single_particle/obs_model.h>
+#include <src/slurm_array.h>
 #include "src/jaz/tomography/tomogram_set.h"
 
 class CtffindRunner
@@ -111,6 +112,10 @@ public:
 
 	// Process at most this number of unprocessed micrographs
 	long do_at_most;
+
+	// SLURM array (--slurm_array): this task estimates the CTFs of its part of the micrographs
+	bool do_slurm_array;
+	SlurmArray slurm_array;
 
 	////// CTFFIND parameters
 	// Size of the box to calculate FFTw

@@ -689,6 +689,215 @@ RFLOAT HealpixSampling::calculateDeltaRot(Matrix1D<RFLOAT> my_direction, RFLOAT 
 	return fabs(ASIND(my_rot_direction(1)));
 }
 
+void HealpixSampling::prepareFastDirectionCache()
+{
+	long int ndir = rot_angles.size();
+	int nsym = R_repository.size();
+	fast_dir_cache.resize((size_t)ndir * (1 + nsym) * 3);
+	for (long int idir = 0; idir < ndir; idir++)
+	{
+		Matrix1D<RFLOAT> my_direction, sym_direction;
+		Euler_angles2direction(rot_angles[idir], tilt_angles[idir], my_direction);
+		double *c = &fast_dir_cache[(size_t)idir * (1 + nsym) * 3];
+		c[0] = XX(my_direction); c[1] = YY(my_direction); c[2] = ZZ(my_direction);
+		for (int j = 0; j < nsym; j++)
+		{
+			sym_direction =  L_repository[j] * (my_direction.transpose() * R_repository[j]).transpose();
+			c[3*(j+1)+0] = XX(sym_direction); c[3*(j+1)+1] = YY(sym_direction); c[3*(j+1)+2] = ZZ(sym_direction);
+		}
+	}
+	fast_dir_cache_ndir = ndir;
+	fast_dir_cache_nsym = nsym;
+}
+
+void HealpixSampling::selectOrientationsWithNonZeroPriorProbabilityFast(
+		RFLOAT prior_rot, RFLOAT prior_tilt, RFLOAT prior_psi,
+		RFLOAT sigma_rot, RFLOAT sigma_tilt, RFLOAT sigma_psi,
+    	std::vector<int> &pointer_dir_nonzeroprior, std::vector<RFLOAT> &directions_prior,
+    	std::vector<int> &pointer_psi_nonzeroprior, std::vector<RFLOAT> &psi_prior,
+		bool do_bimodal_search_psi,
+		RFLOAT sigma_cutoff, RFLOAT sigma_tilt_from_ninety, RFLOAT sigma_psi_from_zero)
+{
+	int nsym = R_repository.size();
+	if (!is_3D || isRelax || !(sigma_rot > 0.) || !(sigma_tilt > 0.) || sigma_tilt_from_ninety > 0. ||
+	    fast_dir_cache_ndir != (long int)rot_angles.size() || fast_dir_cache_nsym != nsym)
+	{
+		selectOrientationsWithNonZeroPriorProbability(prior_rot, prior_tilt, prior_psi, sigma_rot, sigma_tilt, sigma_psi,
+				pointer_dir_nonzeroprior, directions_prior, pointer_psi_nonzeroprior, psi_prior,
+				do_bimodal_search_psi, sigma_cutoff, sigma_tilt_from_ninety, sigma_psi_from_zero);
+		return;
+	}
+
+	// Directions: same arithmetic as selectOrientationsWithNonZeroPriorProbability (sigma_rot > 0 && sigma_tilt > 0, no relax)
+	pointer_dir_nonzeroprior.clear();
+	directions_prior.clear();
+	Matrix1D<RFLOAT> prior_direction;
+	Euler_angles2direction(prior_rot, prior_tilt, prior_direction);
+	const double p0 = XX(prior_direction), p1 = YY(prior_direction), p2 = ZZ(prior_direction);
+	RFLOAT sumprior = 0.;
+	RFLOAT best_ang = 9999.;
+	long int best_idir = -999;
+	RFLOAT biggest_sigma = XMIPP_MAX(sigma_rot, sigma_tilt);
+	long int ndir = rot_angles.size();
+	// acos is monotonic: directions whose (best) dot product is clearly below cos(cutoff) cannot pass the
+	// cutoff test and are skipped without evaluating ACOSD. Directions near or inside the cutoff use the exact test.
+	// The nearest-direction fallback (when nothing passes) is recomputed exactly below.
+	const RFLOAT cut_deg = sigma_cutoff * biggest_sigma;
+	const bool use_prefilter = !do_bimodal_search_psi && cut_deg < 179.;
+	const double dot_min = use_prefilter ? cos(DEG2RAD(cut_deg)) - 1e-6 : -2.;
+	for (long int idir = 0; idir < ndir; idir++)
+	{
+		const double *c = &fast_dir_cache[(size_t)idir * (1 + nsym) * 3];
+		const double *best = c;
+		RFLOAT best_dotProduct = p0 * c[0] + p1 * c[1] + p2 * c[2];
+		for (int j = 0; j < nsym; j++)
+		{
+			const double *sc = c + 3 * (j + 1);
+			RFLOAT my_dotProduct = p0 * sc[0] + p1 * sc[1] + p2 * sc[2];
+			if (my_dotProduct > best_dotProduct)
+			{
+				best = sc;
+				best_dotProduct = my_dotProduct;
+			}
+		}
+		const double best_dot_exact = best[0] * p0 + best[1] * p1 + best[2] * p2;
+		if (best_dot_exact < dot_min)
+			continue;
+		RFLOAT diffang = ACOSD( best_dot_exact );
+		if (diffang > 180.)
+			diffang = ABS(diffang - 360.);
+		if (do_bimodal_search_psi && (diffang > 90.))
+			diffang = ABS(diffang - 180.);
+		if (diffang < sigma_cutoff * biggest_sigma)
+		{
+			pointer_dir_nonzeroprior.push_back(idir);
+			RFLOAT prior = gaussian1D(diffang, biggest_sigma, 0.);
+			sumprior += prior;
+			directions_prior.push_back(prior);
+		}
+		if (diffang < best_ang)
+		{
+			best_idir = idir;
+			best_ang = diffang;
+		}
+	}
+	for (long int idir = 0; idir < directions_prior.size(); idir++)
+		directions_prior[idir] /= sumprior;
+	if (directions_prior.size() == 0)
+	{
+		// nearest direction, exactly as in selectOrientationsWithNonZeroPriorProbability (all directions evaluated)
+		best_ang = 9999.;
+		best_idir = -999;
+		for (long int idir = 0; idir < ndir; idir++)
+		{
+			const double *c = &fast_dir_cache[(size_t)idir * (1 + nsym) * 3];
+			const double *best = c;
+			RFLOAT best_dotProduct = p0 * c[0] + p1 * c[1] + p2 * c[2];
+			for (int j = 0; j < nsym; j++)
+			{
+				const double *sc = c + 3 * (j + 1);
+				RFLOAT my_dotProduct = p0 * sc[0] + p1 * sc[1] + p2 * sc[2];
+				if (my_dotProduct > best_dotProduct)
+				{
+					best = sc;
+					best_dotProduct = my_dotProduct;
+				}
+			}
+			RFLOAT diffang = ACOSD( best[0] * p0 + best[1] * p1 + best[2] * p2 );
+			if (diffang > 180.)
+				diffang = ABS(diffang - 360.);
+			if (do_bimodal_search_psi && (diffang > 90.))
+				diffang = ABS(diffang - 180.);
+			if (diffang < best_ang)
+			{
+				best_idir = idir;
+				best_ang = diffang;
+			}
+		}
+		pointer_dir_nonzeroprior.push_back(best_idir);
+		if (best_idir < 0)
+			REPORT_ERROR("HealpixSampling::selectOrientationsWithNonZeroPriorProbabilityFast BUG: best_idir < 0");
+		directions_prior.push_back(1.);
+	}
+
+	// Psi-angles: verbatim copy of the psi part of selectOrientationsWithNonZeroPriorProbability
+	pointer_psi_nonzeroprior.clear();
+	psi_prior.clear();
+	RFLOAT sumpriorpsi = 0.;
+	RFLOAT sumprior_withsigmafromzero = 0.;
+	RFLOAT best_diff = 9999.;
+	long int best_ipsi = -999;
+	for (long int ipsi = 0; ipsi < psi_angles.size(); ipsi++)
+	{
+		bool is_nonzero_pdf = false;
+		if (sigma_psi > 0.)
+		{
+			RFLOAT diffpsi = ABS(psi_angles[ipsi] - prior_psi);
+			if (diffpsi > 180.)
+				diffpsi = ABS(diffpsi - 360.);
+			if (do_bimodal_search_psi && (diffpsi > 90.))
+				diffpsi = ABS(diffpsi - 180.);
+			if (diffpsi < sigma_cutoff * sigma_psi)
+			{
+				RFLOAT prior = gaussian1D(diffpsi, sigma_psi, 0.);
+				pointer_psi_nonzeroprior.push_back(ipsi);
+				psi_prior.push_back(prior);
+				sumpriorpsi += prior;
+				is_nonzero_pdf = true;
+				if (prior == 0.)
+					REPORT_ERROR("prior on psi is zero!");
+			}
+			if (diffpsi < best_diff)
+			{
+				best_ipsi = ipsi;
+				best_diff = diffpsi;
+			}
+		}
+		else
+		{
+			pointer_psi_nonzeroprior.push_back(ipsi);
+			psi_prior.push_back(1.);
+			sumpriorpsi += 1.;
+			is_nonzero_pdf = true;
+		}
+		if (sigma_psi_from_zero > 0. && is_nonzero_pdf)
+		{
+			long int mypos = pointer_psi_nonzeroprior.size() - 1;
+			RFLOAT diff_psi = psi_angles[ipsi];
+			if (diff_psi > 180.)
+				diff_psi -= 360.;
+			else if (diff_psi < -180.)
+				diff_psi += 360.;
+			diff_psi = ABS(diff_psi);
+			if (diff_psi > sigma_cutoff * sigma_psi_from_zero)
+			{
+				pointer_psi_nonzeroprior.pop_back();
+				psi_prior.pop_back();
+			}
+			else
+			{
+				RFLOAT prior = gaussian1D(diff_psi, sigma_psi_from_zero, 0.);
+				psi_prior[mypos] *= prior;
+				sumprior_withsigmafromzero += psi_prior[mypos];
+			}
+		}
+	}
+	for (long int ipsi = 0; ipsi < psi_prior.size(); ipsi++)
+	{
+		if (sigma_psi_from_zero > 0.)
+			psi_prior[ipsi] /= sumprior_withsigmafromzero;
+		else
+			psi_prior[ipsi] /= sumpriorpsi;
+	}
+	if (psi_prior.size() == 0)
+	{
+		if (best_ipsi < 0)
+			REPORT_ERROR("HealpixSampling::selectOrientationsWithNonZeroPriorProbabilityFast BUG: best_ipsi < 0");
+		pointer_psi_nonzeroprior.push_back(best_ipsi);
+		psi_prior.push_back(1.);
+	}
+}
+
 void HealpixSampling::selectOrientationsWithNonZeroPriorProbability(
 		RFLOAT prior_rot, RFLOAT prior_tilt, RFLOAT prior_psi,
 		RFLOAT sigma_rot, RFLOAT sigma_tilt, RFLOAT sigma_psi,

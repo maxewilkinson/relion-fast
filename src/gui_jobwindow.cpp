@@ -159,6 +159,12 @@ void JobWindow::setupRunTab()
 
 	place("qsub");
 
+	if (myjob.joboptions.find("nr_gpus") != myjob.joboptions.end())
+		place("nr_gpus");
+
+	if (myjob.joboptions.find("nr_array") != myjob.joboptions.end())
+		place("nr_array");
+
 	char * extra_count_text = getenv ("RELION_QSUB_EXTRA_COUNT");
 	const char extra_count_val = (extra_count_text ? atoi(extra_count_text) : 2);
 	for (int i=1; i<=extra_count_val; i++)
@@ -604,6 +610,7 @@ void JobWindow::initialiseMotioncorrWindow()
 	place("gain_rot", TOGGLE_DEACTIVATE);
 	place("gain_flip", TOGGLE_DEACTIVATE);
 	place("fn_defect", TOGGLE_DEACTIVATE);
+	place("do_fast_motioncorr", TOGGLE_DEACTIVATE);
 
 	current_y += STEPY/2;
 	group4 = new Fl_Group(WCOL0,  MENUHEIGHT, 550, 600-MENUHEIGHT, "");
@@ -1398,6 +1405,10 @@ void JobWindow::initialiseClass2DWindow()
 
 	guientries["use_gpu"].cb_menu_i();
 
+	// Fast (optimised) refine binaries
+	current_y += STEPY/2;
+	place("do_fast_refine");
+
 	tab6->end();
 }
 
@@ -1698,6 +1709,10 @@ void JobWindow::initialiseClass3DWindow()
 	group8->end();
 	guientries["use_gpu"].cb_menu_i(); // This is to make the default effective
 
+	// Fast (optimised) refine binaries
+	current_y += STEPY/2;
+	place("do_fast_refine");
+
 	tab7->end();
 }
 
@@ -1862,6 +1877,10 @@ void JobWindow::initialiseAutorefineWindow()
 	place("gpu_ids");
 	group5->end();
 	guientries["use_gpu"].cb_menu_i(); // This is to make the default effective
+
+	// Fast (optimised) refine binaries
+	current_y += STEPY/2;
+	place("do_fast_refine");
 
 	tab7->end();
 }

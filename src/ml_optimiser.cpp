@@ -43,8 +43,10 @@
 #include "src/macros.h"
 #include "src/error.h"
 #include "src/ml_optimiser.h"
+#include <chrono>
 #ifdef _CUDA_ENABLED
     #include "src/acc/cuda/cuda_ml_optimiser.h"
+    #include "src/acc/cuda/cuda_fast_expectation.h"
     #ifdef CUDA_PROFILING
         #include <nvtx3/nvToolsExt.h>
         #include <cuda_profiler_api.h>
@@ -2556,6 +2558,17 @@ void MlOptimiser::initialiseGeneral(int rank)
     // For new thread-parallelization: each thread does 1 particle, so nr_pool=nr_threads
     nr_pool = x_pool*nr_threads;
 
+    // relion_refine_fast: the batched GPU expectation step works on large batches of particles
+    if (fast_mode)
+    {
+        const char *fb = getenv("RELION_FAST_BATCH");
+        long int fast_batch = (fb == NULL) ? 2048 : textToInteger(fb);
+        if (nr_pool < fast_batch)
+            nr_pool = fast_batch;
+        if (verb > 0)
+            std::cout << " relion_refine_fast: using the optimised (batched) code paths; particle batch size = " << nr_pool << std::endl;
+    }
+
     if (do_fast_subsets)
     {
         if (nr_iter < 20)
@@ -3586,8 +3599,50 @@ void MlOptimiser::iterate()
 
 }
 
+void MlOptimiser::fastReconstruct(BackProjector &bp, MultidimArray<RFLOAT> &vol_out, int max_iter_preweight, bool do_map,
+		const MultidimArray<RFLOAT> &tau2, RFLOAT tau2_fudge, RFLOAT normalise, int minres_map)
+{
+#ifdef _CUDA_ENABLED
+	if (fast_mode && do_gpu)
+	{
+		const char *env = getenv("RELION_FAST_GPU_RECONSTRUCT");
+		if (env == NULL || atoi(env) != 0)
+		{
+			if (fastCudaReconstructBP(bp, vol_out, max_iter_preweight, do_map, tau2, tau2_fudge, normalise, minres_map, fastCudaDevice(this)))
+				return;
+			if (!fast_recon_warned)
+			{
+				std::cerr << " relion_refine_fast: GPU reconstruction not possible here, using the CPU reconstruction" << std::endl;
+				fast_recon_warned = true;
+			}
+		}
+	}
+#endif
+	bp.reconstruct(vol_out, max_iter_preweight, do_map, tau2, tau2_fudge, normalise, minres_map, false);
+}
+
+size_t MlOptimiser::fastGpuReserveBytes(size_t free_bytes)
+{
+    // relion_refine_fast does most of the expectation-step work in its own engine; RELION's custom
+    // allocator only needs to serve the remaining standard code paths.
+    const char *e = getenv("RELION_FAST_GPU_RESERVE_GB");
+    size_t r;
+    if (e != NULL)
+        r = (size_t)(textToFloat(e) * 1024. * 1024. * 1024.);
+    else
+    {
+        r = (size_t)(0.75 * (double)free_bytes);
+        size_t cap = (size_t)64 << 30;
+        if (r > cap) r = cap;
+    }
+    fast_gpu_reserve_bytes = r;
+    return r;
+}
+
 void MlOptimiser::expectation()
 {
+    if (fast_mode)
+        fast_iteration_counter++;
 
 //#define DEBUG_EXP
 #ifdef DEBUG_EXP
@@ -3687,6 +3742,8 @@ void MlOptimiser::expectation()
             HANDLE_ERROR(accGPUMemGetInfo( &free, &total ));
 
             size_t required_free = requested_free_gpu_memory + GPU_THREAD_MEMORY_OVERHEAD_MB*1000*1000*threadcountOnDevice[i];
+            if (fast_mode)
+                required_free += fastGpuReserveBytes(free);
 
             if (free < required_free)
             {
@@ -3880,6 +3937,10 @@ void MlOptimiser::expectation()
 #if defined _CUDA_ENABLED || defined _HIP_ENABLED
     if (do_gpu)
     {
+#ifdef _CUDA_ENABLED
+        if (fast_mode)
+            fastCudaFinaliseExpectation(this);
+#endif
         for (int i = 0; i < accDataBundles.size(); i ++)
         {
             MlDeviceBundle* b = ((MlDeviceBundle*)accDataBundles[i]);
@@ -4068,10 +4129,17 @@ void MlOptimiser::expectationSetup()
 
     // Initialise Projectors and fill vector with power_spectra for all classes
     MultidimArray<RFLOAT> *my_fourier_mask = (XSIZE(helical_fourier_mask) > 0) ? &helical_fourier_mask : NULL;
+    auto fx_tm0 = std::chrono::steady_clock::now();
     mymodel.setFourierTransformMaps(!fix_tau, nr_threads, strict_lowres_exp, my_fourier_mask);
+    auto fx_tm1 = std::chrono::steady_clock::now();
 
     // Initialise all weighted sums to zero
     wsum_model.initZeros();
+#ifdef _CUDA_ENABLED
+    if (fast_mode && fast_verb > 0 && fastVerbose())
+        std::cout << " relion_refine_fast: setFourierTransformMaps= " << std::chrono::duration<double>(fx_tm1 - fx_tm0).count()
+                  << " s, wsum initZeros= " << std::chrono::duration<double>(std::chrono::steady_clock::now() - fx_tm1).count() << " s" << std::endl;
+#endif
 }
 
 void MlOptimiser::expectationSetupCheckMemory(int myverb)
@@ -4213,6 +4281,17 @@ void MlOptimiser::expectationSomeParticles(long int my_first_part_id, long int m
     exp_my_first_part_id = my_first_part_id;
     exp_my_last_part_id = my_last_part_id;
 
+    // relion_refine_fast: split the image names of this batch once (instead of once per particle)
+    bool fast_read = fast_mode && do_parallel_disc_io && !do_preread_images && mymodel.data_dim != 3;
+    if (fast_mode)
+    {
+        fast_fn_imgs.clear();
+        std::istringstream split(exp_fn_img);
+        FileName fn_tmp;
+        while (getline(split, fn_tmp))
+            fast_fn_imgs.push_back(fn_tmp);
+    }
+
     // Make sure random division is always the same with the same seed
     if (do_generate_seeds && ((do_firstiter_cc && iter == 2) || (!do_firstiter_cc && iter == 1)) )
     {
@@ -4306,7 +4385,7 @@ void MlOptimiser::expectationSomeParticles(long int my_first_part_id, long int m
 
         // Sjors 7 March 2016 to prevent too high disk access... Read in all pooled images simultaneously
         // Don't do this for sub-tomograms to save RAM!
-        if (do_parallel_disc_io && !do_preread_images && mymodel.data_dim != 3)
+        if (do_parallel_disc_io && !do_preread_images && mymodel.data_dim != 3 && !fast_read)
         {
             // Read in the actual image from disc, only open/close common stacks once
 
@@ -4339,9 +4418,84 @@ void MlOptimiser::expectationSomeParticles(long int my_first_part_id, long int m
 
     } //end loop over part_id
 
+    if (fast_read)
+    {
+        // relion_refine_fast: read the images of this batch with all threads (same result as the serial loop above)
+        long int nr_imgs = my_last_part_id - my_first_part_id + 1;
+        exp_imgs.clear();
+        exp_imgs.resize(nr_imgs);
+        RelionError *read_err = NULL;
+        // Reading is I/O-bound (network filesystems benefit from many concurrent requests): use more threads than cores
+        const char *env_rt = getenv("RELION_FAST_READ_THREADS");
+        int read_threads = (env_rt != NULL) ? XMIPP_MAX(1, atoi(env_rt)) : XMIPP_MAX(nr_threads, 16);
+        long int chunk = XMIPP_MAX(1, (nr_imgs + 4 * read_threads - 1) / (4 * read_threads));
+        #pragma omp parallel num_threads(read_threads)
+        {
+            fImageHandler hFile;
+            FileName fn_img, fn_stack, fn_open_stack = "";
+            long int dump;
+            #pragma omp for schedule(dynamic, 1)
+            for (long int c0 = 0; c0 < nr_imgs; c0 += chunk)
+            {
+                for (long int i = c0; i < XMIPP_MIN(nr_imgs, c0 + chunk); i++)
+                {
+                    try
+                    {
+                        long int part_id = mydata.sorted_idx[my_first_part_id + i];
+                        if (!mydata.getImageNameOnScratch(part_id, fn_img))
+                            fn_img = fast_fn_imgs[i];
+                        fn_img.decompose(dump, fn_stack);
+                        if (fn_stack != fn_open_stack)
+                        {
+                            hFile.openFile(fn_stack, WRITE_READONLY);
+                            fn_open_stack = fn_stack;
+                        }
+                        Image<RFLOAT> img;
+                        img.readFromOpenFile(fn_img, hFile, -1, false);
+                        img().setXmippOrigin();
+                        exp_imgs[i] = img();
+                    }
+                    catch (RelionError XE)
+                    {
+                        #pragma omp critical(fast_read_err)
+                        if (read_err == NULL) read_err = new RelionError(XE.msg, XE.file, XE.line);
+                    }
+                }
+            }
+        }
+        if (read_err != NULL) throw *read_err;
+    }
+
 
 #ifdef DEBUG_EXPSOME
     std::cerr << " exp_my_first_part_id= " << exp_my_first_part_id << " exp_my_last_part_id= " << exp_my_last_part_id << std::endl;
+#endif
+#ifdef _CUDA_ENABLED
+    // relion_refine_fast: batched GPU expectation step (falls back to the standard path when not supported)
+    if (fast_mode && do_gpu)
+    {
+        std::string why;
+        bool fast_ok = fastCudaSupported(this, why);
+        if (fast_reported_iter != iter)
+        {
+            fast_reported_iter = iter;
+            if (verb > 0 || fast_verb > 0)
+            {
+                if (fast_ok)
+                    std::cout << " relion_refine_fast: iteration " << iter << " uses the batched GPU expectation step" << std::endl;
+                else
+                    std::cout << " relion_refine_fast: iteration " << iter << " uses the standard expectation step (" << why << ")" << std::endl;
+            }
+        }
+        if (fast_ok)
+        {
+            fastCudaExpectationSomeParticles(this, my_first_part_id, my_last_part_id);
+#ifdef TIMING
+            timer.toc(TIMING_ESP);
+#endif
+            return;
+        }
+    }
 #endif
     if (!do_cpu)
     {
@@ -5077,6 +5231,15 @@ void MlOptimiser::maximization()
                                 (iclass == 0));
                     }
                     else
+                        if (fast_mode)
+                            fastReconstruct(wsum_model.BPref[iclass], mymodel.Iref[iclass],
+                                gradient_refine ? 0: gridding_nr_iter,
+                                do_map,
+                                mymodel.tau2_class[iclass],
+                                mymodel.tau2_fudge_factor,
+                                wsum_model.pdf_class[iclass],
+                                minres_map);
+                        else
                         (wsum_model.BPref[iclass]).reconstruct(mymodel.Iref[iclass],
                                 gradient_refine ? 0: gridding_nr_iter,
                                 do_map,
@@ -9362,6 +9525,12 @@ void MlOptimiser::updateOverallChangesInHiddenVariables()
 
 void MlOptimiser::calculateExpectedAngularErrors(long int my_first_part_id, long int my_last_part_id)
 {
+    if (fast_mode && nr_threads > 1)
+    {
+        calculateExpectedAngularErrorsParallel(my_first_part_id, my_last_part_id);
+        return;
+    }
+
 
      // Separate angular error estimate for each of the classes
     acc_rot = acc_trans = 999.; // later XMIPP_MIN will be taken to find the best class...
@@ -9718,6 +9887,424 @@ void MlOptimiser::calculateExpectedAngularErrors(long int my_first_part_id, long
 
             progress_bar(nr_particles*iclass + metadata_offset);
         } // end for part_id
+
+        mymodel.acc_rot[iclass]   = acc_rot_class / (RFLOAT)nr_particles;
+        mymodel.acc_trans[iclass] = acc_trans_class / (RFLOAT)nr_particles;
+
+        // Store normalised spectral contributions to orientability
+        if (mymodel.orientability_contrib[iclass].sum() > 0.)
+            mymodel.orientability_contrib[iclass]   /= mymodel.orientability_contrib[iclass].sum();
+
+        // Keep the orientational accuracy of the best class for the auto-sampling approach
+        acc_rot     = XMIPP_MIN(mymodel.acc_rot[iclass], acc_rot);
+        acc_trans   = XMIPP_MIN(mymodel.acc_trans[iclass], acc_trans);
+
+
+        // Richard's formula with Greg's constant
+        //RFLOAT b_orient = (acc_rot_class*acc_rot_class* particle_diameter*particle_diameter) / 3000.;
+        //std::cout << " + expected B-factor from the orientational errors = "
+        //		<< b_orient<<std::endl;
+        // B=8 PI^2 U^2
+        //std::cout << " + expected B-factor from the translational errors = "
+        //		<< 8 * PI * PI * mymodel.pixel_size * mymodel.pixel_size * acc_trans_class * acc_trans_class << std::endl;
+
+    } // end loop iclass
+    progress_bar(nr_particles * mymodel.nr_classes * mymodel.nr_bodies);
+
+
+    std::cout << " Auto-refine: Estimated accuracy angles= " << acc_rot<< " degrees; offsets= " << acc_trans << " Angstroms" << std::endl;
+    // Warn for inflated resolution estimates
+    if (acc_rot > 10. && do_auto_refine)
+    {
+        std::cout << " Auto-refine: WARNING: Iter = " << iter << " The angular accuracy is worse than 10 degrees, so basically you cannot align your particles (yet)!" << std::endl;
+        std::cout << " Auto-refine: WARNING: You probably need not worry if the accuracy improves during the next few iterations." << std::endl;
+        std::cout << " Auto-refine: WARNING: However, if the problem persists it may lead to spurious FSC curves, so be wary of inflated resolution estimates..." << std::endl;
+        std::cout << " Auto-refine: WARNING: Sometimes it is better to tune resolution yourself by adjusting T in a 3D-classification with a single class." << std::endl;
+    }
+
+}
+
+void MlOptimiser::calculateExpectedAngularErrorsParallel(long int my_first_part_id, long int my_last_part_id)
+{
+
+     // Separate angular error estimate for each of the classes
+    acc_rot = acc_trans = 999.; // later XMIPP_MIN will be taken to find the best class...
+
+    // P(X | X_1) / P(X | X_2) = exp ( |F_1 - F_2|^2 / (-2 sigma2) )
+    // exp(-4.60517) = 0.01
+    RFLOAT pvalue = 4.60517;
+
+    std::cout << " Estimating accuracies in the orientational assignment ... " << std::endl;
+    int nr_particles = (my_last_part_id - my_first_part_id + 1);
+    init_progress_bar( nr_particles * mymodel.nr_classes * mymodel.nr_bodies);
+    for (int iclass = 0; iclass < mymodel.nr_classes * mymodel.nr_bodies; iclass++)
+    {
+
+        // Don't do this for (almost) empty classes, but always for multi-body refinement
+        if (mymodel.nr_bodies == 1 && mymodel.pdf_class[iclass] < 0.01)
+        {
+            mymodel.acc_rot[iclass]   = 999.;
+            mymodel.acc_trans[iclass] = 999.;
+            continue;
+        }
+
+        // Initialise the orientability arrays that will be written out in the model.star file
+        // These are for the user's information only: nothing will be actually done with them
+#ifdef DEBUG_CHECKSIZES
+        if (iclass >= (mymodel.orientability_contrib).size())
+        {
+            std::cerr<< "iclass= "<<iclass<<" (mymodel.orientability_contrib).size()= "<< (mymodel.orientability_contrib).size() <<std::endl;
+            REPORT_ERROR("iclass >= (mymodel.orientability_contrib).size()");
+        }
+#endif
+        (mymodel.orientability_contrib)[iclass].initZeros(mymodel.ori_size/2 + 1);
+
+        RFLOAT acc_rot_class = 0.;
+        RFLOAT acc_trans_class = 0.;
+        // Particles are already in random order, so just move from 0 to n_trials
+        long int sum_nr_images = 0;
+        // relion_refine_fast: particles in parallel; per-particle results are summed afterwards in the original order
+        std::vector<RFLOAT> p_ang(nr_particles, 0.), p_sh(nr_particles, 0.);
+        std::vector<MultidimArray<RFLOAT> > p_contrib(nr_particles);
+        RelionError *p_err = NULL;
+        #pragma omp parallel for num_threads(nr_threads) schedule(dynamic, 1)
+        for (long int metadata_offset = 0; metadata_offset < nr_particles; metadata_offset++)
+        {
+          try
+          {
+            long int part_id_sorted = my_first_part_id + metadata_offset;
+            p_contrib[metadata_offset].initZeros(mymodel.ori_size/2 + 1);
+
+            std::vector<MultidimArray<RFLOAT> > Fctfs;
+            long int part_id = mydata.sorted_idx[part_id_sorted];
+
+            int group_id = mydata.getGroupId(part_id);
+            RFLOAT my_pixel_size = mydata.getImagePixelSize(part_id);
+            const int optics_group = mydata.getOpticsGroup(part_id);
+            bool ctf_premultiplied = mydata.obsModel.getCtfPremultiplied(optics_group);
+
+            // Set current_image_size to the coarse_size to calculate expected angular errors
+            int current_image_size;
+            if (strict_highres_exp > 0. && !do_acc_currentsize_despite_highres_exp)
+            {
+                // Use smaller images in both passes and keep a maximum on coarse_size, just like in FREALIGN
+                current_image_size = image_coarse_size[optics_group];
+            }
+            else
+            {
+                // Use smaller images in the first pass, but larger ones in the second pass
+                current_image_size = image_current_size[optics_group];
+            }
+
+            RFLOAT remap_image_sizes = (mymodel.ori_size * mymodel.pixel_size) / (image_full_size[optics_group] * my_pixel_size);
+            MultidimArray<int> * myMresol = (current_image_size == image_coarse_size[optics_group]) ? &Mresol_coarse[optics_group] : &Mresol_fine[optics_group];
+
+            // Pre-calculate CTFs for all img_id of this particle
+            if (do_ctf_correction)
+            {
+                for (int img_id = 0; img_id < mydata.numberOfImagesInParticle(part_id); img_id++)
+                {
+
+                    MultidimArray<RFLOAT> Fctf;
+                    // Get CTF for this particle
+                    if (mymodel.data_dim == 3)
+                    {
+                        Image<RFLOAT> Ictf;
+                        // Read CTF-image from disc
+                        FileName fn_ctf;
+                        if (!mydata.getImageNameOnScratch(part_id, fn_ctf, true))
+                        {
+                            std::istringstream split(exp_fn_ctf);
+                            // Get the right line in the exp_fn_img string
+                            for (int i = 0; i <= metadata_offset; i++)
+                                getline(split, fn_ctf);
+                        }
+                        Ictf.read(fn_ctf);
+                        Fctf.resize(current_image_size, current_image_size, current_image_size / 2 + 1);
+
+                        MultidimArray<RFLOAT> FstMulti;
+                        get3DCTFAndMulti(Ictf(), Fctf, FstMulti, ctf_premultiplied);
+
+                        if (NZYXSIZE(FstMulti) > 0)
+                        {
+                            if (normalised_subtomos)
+                            {
+                                FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(Fctf)
+                                    DIRECT_MULTIDIM_ELEM(Fctf, n) *= DIRECT_MULTIDIM_ELEM(FstMulti, n);
+                            }
+                            else if (do_skip_subtomo_correction)
+                            {
+                                FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(Fctf)
+                                {
+                                    RFLOAT mySTMulti = DIRECT_MULTIDIM_ELEM(FstMulti, n);
+                                    if (mySTMulti > 0)
+                                        DIRECT_MULTIDIM_ELEM(Fctf, n) /= mySTMulti;
+                                }
+                            }
+                            // If subtomos/CTFs ared non multiplicity normalised then Fctf is already correct
+                        }
+                    }
+                    else
+                    {
+                        Fctf.resize(current_image_size, current_image_size / 2 + 1);
+
+                        // Get parameters that change per-particle from the exp_metadata
+                        CTF ctf;
+
+                        if (mydata.is_tomo)
+                            ctf.setValuesByGroup(
+                                    &mydata.obsModel, optics_group,
+                                    mydata.particles[part_id].images[img_id].defU,
+                                    mydata.particles[part_id].images[img_id].defV,
+                                    mydata.particles[part_id].images[img_id].defAngle,
+                                    mydata.particles[part_id].images[img_id].bfactor,
+                                    mydata.particles[part_id].images[img_id].scale,
+                                    mydata.particles[part_id].images[img_id].phase_shift,
+                                    mydata.particles[part_id].images[img_id].dose);
+                        else
+                            ctf.setValuesByGroup(
+                                    &mydata.obsModel, optics_group,
+                                    DIRECT_A2D_ELEM(exp_metadata, metadata_offset, METADATA_CTF_DEFOCUS_U),
+                                    DIRECT_A2D_ELEM(exp_metadata, metadata_offset, METADATA_CTF_DEFOCUS_V),
+                                    DIRECT_A2D_ELEM(exp_metadata, metadata_offset, METADATA_CTF_DEFOCUS_ANGLE),
+                                    DIRECT_A2D_ELEM(exp_metadata, metadata_offset, METADATA_CTF_BFACTOR),
+                                    DIRECT_A2D_ELEM(exp_metadata, metadata_offset, METADATA_CTF_KFACTOR),
+                                    DIRECT_A2D_ELEM(exp_metadata, metadata_offset, METADATA_CTF_PHASE_SHIFT),
+                                    -1.);
+
+                        ctf.getFftwImage(Fctf, image_full_size[optics_group], image_full_size[optics_group],my_pixel_size,
+                                         ctf_phase_flipped, only_flip_phases, intact_ctf_first_peak, true,
+                                         do_ctf_padding);
+
+                        // JO 5Mar2020: For both 2D and 3D data, CTF^2 will be provided if ctf_premultiplied!
+                        if (ctf_premultiplied)
+                        {
+                            FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(Fctf)
+                            {
+                                DIRECT_MULTIDIM_ELEM(Fctf, n) *= DIRECT_MULTIDIM_ELEM(Fctf, n);
+                            }
+                        }
+                    }
+
+                    // Store Fctf for each img_id
+                    Fctfs.push_back(Fctf);
+
+                } // end for img_id
+            } // end if do_ctf
+
+            // Search 2 times: ang and off
+            // Don't estimate rotational accuracies if we're doing do_skip_rotate
+            int imode_start = (do_skip_rotate) ? 1 : 0;
+            for (int imode = imode_start; imode < 2; imode++)
+            {
+                RFLOAT ang_error = 0.;
+                RFLOAT sh_error = 0.;
+                RFLOAT ang_step;
+                RFLOAT sh_step;
+                RFLOAT my_snr = 0.;
+
+                // Search for ang_error and sh_error where there are at least 3-sigma differences!
+                // 13feb12: change for explicit probability at P=0.01
+                while (my_snr <= pvalue)
+                {
+                    // Gradually increase the step size
+                    if (ang_error < 0.2)
+                        ang_step = 0.05;
+                    else if (ang_error < 1.)
+                        ang_step = 0.1;
+                    else if (ang_error < 2.)
+                        ang_step = 0.2;
+                    else if (ang_error < 5.)
+                        ang_step = 0.5;
+                    else if (ang_error < 10.)
+                        ang_step = 1.0;
+                    else if (ang_error < 20.)
+                        ang_step = 2;
+                    else
+                        ang_step = 5.0;
+
+                    if (sh_error < 1.)
+                        sh_step = 0.1;
+                    else if (sh_error < 2.)
+                        sh_step = 0.2;
+                    else if (sh_error < 5.)
+                        sh_step = 0.5;
+                    else if (sh_error < 10.)
+                        sh_step = 1.0;
+                    else
+                        sh_step = 2.0;
+
+                    ang_error += ang_step;
+                    sh_error += sh_step;
+
+                    // Prevent an endless while by putting boundaries on ang_error and sh_error
+                    if ( (imode == 0 && ang_error > 30.) || (imode == 1 && sh_error > 10.) )
+                        break;
+
+                    RandomStream rng(random_seed, RANDOM_ACCURACY, part_id);
+
+                    MultidimArray<Complex > F1, F2;
+                    Matrix2D<RFLOAT> A1, A2;
+
+                    RFLOAT rot1 = DIRECT_A2D_ELEM(exp_metadata, metadata_offset, METADATA_ROT);
+                    RFLOAT tilt1 = DIRECT_A2D_ELEM(exp_metadata, metadata_offset, METADATA_TILT);
+                    RFLOAT psi1 = DIRECT_A2D_ELEM(exp_metadata, metadata_offset, METADATA_PSI);
+                    RFLOAT xoff1 = 0.;
+                    RFLOAT yoff1 = 0.;
+                    RFLOAT zoff1 = 0.;
+
+                    // sum my_snr over all img_id
+                    my_snr = 0.;
+                    for (int img_id = 0; img_id < mydata.numberOfImagesInParticle(part_id); img_id++)
+                    {
+
+                        if (mymodel.data_dim == 2)
+                            F1.initZeros(current_image_size, current_image_size/ 2 + 1);
+                        else
+                            F1.initZeros(current_image_size, current_image_size, current_image_size/ 2 + 1);
+
+                        // Get the FT of the first image
+                        Euler_angles2matrix(rot1, tilt1, psi1, A1, false);
+
+                        if (mydata.is_tomo) A1 = mydata.getRotationMatrix(part_id, img_id) * A1;
+                        A1 = mydata.obsModel.applyAnisoMag(A1, optics_group);
+                        A1 = mydata.obsModel.applyScaleDifference(A1, optics_group, mymodel.ori_size, mymodel.pixel_size);
+                        (mymodel.PPref[iclass]).get2DFourierTransform(F1, A1);
+
+                        // Apply the angular or shift error
+                        RFLOAT rot2 = rot1;
+                        RFLOAT tilt2 = tilt1;
+                        RFLOAT psi2 = psi1;
+                        RFLOAT xshift = xoff1;
+                        RFLOAT yshift = yoff1;
+                        RFLOAT zshift = zoff1;
+
+                        // Perturb psi or xoff , depending on the mode
+                        if (imode == 0)
+                        {
+                            if (mymodel.ref_dim == 3)
+                            {
+                                // Randomly change rot, tilt or psi
+                                RFLOAT ran = rng.unif();
+                                if (ran < 0.3333)
+                                    rot2 = rot1 + ang_error;
+                                else if (ran < 0.6667)
+                                    tilt2 = tilt1 + ang_error;
+                                else
+                                    psi2  = psi1 + ang_error;
+                            }
+                            else
+                            {
+                                psi2  = psi1 + ang_error;
+                            }
+                        }
+                        else
+                        {
+                            // Randomly change xoff or yoff
+                            RFLOAT ran = rng.unif();
+                            if (mymodel.data_dim == 3 || mydata.is_tomo)
+                            {
+                                if (ran < 0.3333)
+                                    xshift = xoff1 + sh_error;
+                                else if (ran < 0.6667)
+                                    yshift = yoff1 + sh_error;
+                                else
+                                    zshift = zoff1 + sh_error;
+                            }
+                            else
+                            {
+                                if (ran < 0.5)
+                                    xshift = xoff1 + sh_error;
+                                else
+                                    yshift = yoff1 + sh_error;
+                            }
+                        }
+                        // Get the FT of the second image
+                        if (mymodel.data_dim == 2)
+                            F2.initZeros(current_image_size, current_image_size/ 2 + 1);
+                        else
+                            F2.initZeros(current_image_size, current_image_size, current_image_size/ 2 + 1);
+
+                        if (imode == 0)
+                        {
+                            // Get new rotated version of reference
+                            Euler_angles2matrix(rot2, tilt2, psi2, A2, false);
+                            if (mydata.is_tomo) A2 = mydata.getRotationMatrix(part_id, img_id) * A2;
+                            A2 = mydata.obsModel.applyAnisoMag(A2, optics_group);
+                            A2 = mydata.obsModel.applyScaleDifference(A2, optics_group, mymodel.ori_size, mymodel.pixel_size);
+                            (mymodel.PPref[iclass]).get2DFourierTransform(F2, A2);
+                        }
+                        else
+                        {
+                            if (mydata.is_tomo)
+                            {
+                                mydata.getTranslationInTiltSeries(part_id, img_id, xshift, yshift, zshift, xshift, yshift, zshift);
+                            }
+
+                            // Get shifted version
+                            shiftImageInFourierTransform(F1, F2, (RFLOAT)image_full_size[optics_group], -xshift, -yshift, -zshift);
+                        }
+
+                        // Apply CTF to F1 and F2 if necessary
+                        if (do_ctf_correction)
+                        {
+                            // JO 5Mar2020: For both 2D and 3D data, CTF^2 will be provided if ctf_premultiplied!
+                            // JO 5Mar2020: For both 2D and 3D data, CTF^2 will be provided if ctf_premultiplied!
+                            FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(F1)
+                            {
+                                DIRECT_MULTIDIM_ELEM(F1, n) *= DIRECT_MULTIDIM_ELEM(Fctfs[img_id], n);
+                                DIRECT_MULTIDIM_ELEM(F2, n) *= DIRECT_MULTIDIM_ELEM(Fctfs[img_id], n);
+                            }
+                        }
+
+                        FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(F1)
+                        {
+                            int ires = DIRECT_MULTIDIM_ELEM(*myMresol, n);
+                            int ires_remapped = ROUND(remap_image_sizes * ires);
+                            if (ires > 0 && ires_remapped < XSIZE(mymodel.sigma2_noise[optics_group]))
+                            {
+                                my_snr += norm(DIRECT_MULTIDIM_ELEM(F1, n) - DIRECT_MULTIDIM_ELEM(F2, n)) / (2 * sigma2_fudge * mymodel.sigma2_noise[optics_group](ires_remapped) );
+                            }
+                        }
+
+                    } // end for img_id
+
+                    // Only for the psi-angle and the translations, and only when my_prob < 0.01 calculate a histogram of the contributions at each resolution shell
+                    if (my_snr > pvalue && imode == 0)
+                    {
+                        FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(F1)
+                        {
+                            int ires = DIRECT_MULTIDIM_ELEM(*myMresol, n);
+                            int ires_remapped = ROUND(remap_image_sizes * ires);
+                            if (ires > 0 && ires_remapped < XSIZE(mymodel.sigma2_noise[optics_group]))
+                                p_contrib[metadata_offset](ires_remapped) +=
+                                        norm(DIRECT_MULTIDIM_ELEM(F1, n) - DIRECT_MULTIDIM_ELEM(F2, n)) / ( (2 * sigma2_fudge * mymodel.sigma2_noise[optics_group](ires_remapped) ) );
+                        }
+                    }
+
+                } // end while my_snr >= pvalue
+                if (imode == 0)
+                    p_ang[metadata_offset] = ang_error;
+                else if (imode == 1)
+                    p_sh[metadata_offset] = my_pixel_size * sh_error; // now in Angstroms!
+            } // end for imode
+
+          }
+          catch (RelionError XE)
+          {
+            #pragma omp critical(fast_acc_err)
+            if (p_err == NULL) p_err = new RelionError(XE.msg, XE.file, XE.line);
+          }
+        } // end for part_id
+        if (p_err != NULL) throw *p_err;
+        for (long int ip = 0; ip < nr_particles; ip++)
+        {
+            acc_rot_class += p_ang[ip];
+            acc_trans_class += p_sh[ip];
+            FOR_ALL_DIRECT_ELEMENTS_IN_ARRAY1D(p_contrib[ip])
+                DIRECT_A1D_ELEM(mymodel.orientability_contrib[iclass], i) += DIRECT_A1D_ELEM(p_contrib[ip], i);
+        }
+        progress_bar(nr_particles*iclass + nr_particles - 1);
 
         mymodel.acc_rot[iclass]   = acc_rot_class / (RFLOAT)nr_particles;
         mymodel.acc_trans[iclass] = acc_trans_class / (RFLOAT)nr_particles;

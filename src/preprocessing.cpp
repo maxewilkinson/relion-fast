@@ -18,6 +18,9 @@
  * author citations must be preserved.
  ***************************************************************************/
 #include "src/preprocessing.h"
+#include <unordered_map>
+#include <algorithm>
+#include <unistd.h>
 
 //#define PREP_TIMING
 #ifdef PREP_TIMING
@@ -76,6 +79,7 @@ void Preprocessing::read(int argc, char **argv, int rank)
 	extract_bias_x  = textToInteger(parser.getOption("--extract_bias_x", "Bias in X-direction of picked particles (this value in pixels will be added to the coords)", "0"));
 	extract_bias_y  = textToInteger(parser.getOption("--extract_bias_y", "Bias in Y-direction of picked particles (this value in pixels will be added to the coords)", "0"));
 	only_extract_unfinished = parser.checkOption("--only_do_unfinished", "Extract only particles if the STAR file for that micrograph does not yet exist.");
+	do_slurm_array = parser.checkOption("--slurm_array", "Run as one task of a SLURM job array: extract from this task's part of the micrographs; the last task to finish writes the joined STAR file");
 	extract_minimum_fom = textToFloat(parser.getOption("--minimum_pick_fom", "Minimum value for rlnAutopickFigureOfMerit for particle extraction","-999."));
 
 	int perpart_section = parser.addSection("Particle operations");
@@ -149,6 +153,17 @@ void Preprocessing::initialise()
 
 		if (!MDmics.containsLabel(EMDL_MICROGRAPH_NAME))
 			REPORT_ERROR("Preprocessing::initialise ERROR: Input micrograph STAR file has no rlnMicrographName column!");
+
+		// SLURM array: this task extracts from its part of the micrographs (all of them go into the joined STAR file)
+		slurm_array.initialise(do_slurm_array, fn_part_dir, verb);
+		if (slurm_array.active)
+		{
+			long first, last;
+			slurm_array.block(MDmics.numberOfObjects(), first, last);
+			if (verb > 0)
+				slurm_array.printBlock(MDmics.numberOfObjects(), last - first + 1, "micrographs");
+			if (slurm_array.task > 0) verb = 0; // progress of the first task only
+		}
 
 		if (!obsModelMic.opticsMdt.containsLabel(EMDL_MICROGRAPH_PIXEL_SIZE))
 			REPORT_ERROR("Preprocessing::initialise ERROR: Input micrograph STAR file has no rlnMicrographPixelSize column!");
@@ -553,6 +568,13 @@ void Preprocessing::runExtractParticles()
 		if (verb > 0 && imic % barstep == 0)
 			progress_bar(imic);
 
+		// SLURM array: only this task's part of the micrographs
+		if (slurm_array.active && !slurm_array.inBlock(imic, nr_mics))
+		{
+			imic++;
+			continue;
+		}
+
 		TIMING_TIC(TIMING_TOP);
         micIsUsed = extractParticlesFromFieldOfView(fn_mic, imic);
 		TIMING_TOC(TIMING_TOP);
@@ -565,12 +587,25 @@ void Preprocessing::runExtractParticles()
 		imic++;
 	}
 
-	MDmics = MDoutMics;
 	if (verb > 0)
 		progress_bar(fn_coords.size());
 
+	// SLURM array: the last task to finish joins the STAR files of all micrographs (those without particles have no
+	// STAR file and are skipped)
+	if (slurm_array.active)
+	{
+		long first, last;
+		slurm_array.block(nr_mics, first, last);
+		if (!slurm_array.taskFinished(last - first + 1, "micrographs", fn_part_star + (fn_pick_star != "" ? " and " + fn_pick_star : "")))
+			return;
+		verb = 1;
+	}
+	else
+		MDmics = MDoutMics;
+
 	// Now combine all metadata in a single STAR file
 	joinAllStarFiles();
+	slurm_array.cleanup();
 }
 
 void Preprocessing::readCoordinates(FileName fn_coord, MetaDataTable &MD)
@@ -1007,6 +1042,23 @@ void Preprocessing::extractParticlesFromOneMicrograph(MetaDataTable &MD,
 		obsModelMic.opticsMdt.getValue(EMDL_MICROGRAPH_PIXEL_SIZE, my_angpix, optics_group);
 	}
 
+	// Write the particle stack in a node-local temporary file first, and copy it to the output directory in one go:
+	// appending particles one by one costs several file-system round trips per particle (open, header read,
+	// lock, header rewrite), which made extraction to network file systems about three times slower. The bytes
+	// written are the same. RELION_EXTRACT_LOCAL_STAGING=0 writes directly, as before.
+	FileName fn_write_root = fn_output_img_root;
+	if (dimensionality == 2)
+	{
+		const char *env_staging = getenv("RELION_EXTRACT_LOCAL_STAGING");
+		if (env_staging == NULL || std::string(env_staging) != "0")
+		{
+			const char *tmpdir = getenv("TMPDIR");
+			std::string dir = (tmpdir != NULL && tmpdir[0] != '\0') ? tmpdir : "/tmp";
+			if (access(dir.c_str(), W_OK) == 0)
+				fn_write_root = dir + "/relion_extract_" + integerToString(getpid()) + "_" + integerToString(imic);
+		}
+	}
+
 	// Now window all particles from the micrograph
 	// Now do the actual phase flipping or CTF-multiplication
 	MultidimArray<Complex> FT;
@@ -1165,7 +1217,8 @@ void Preprocessing::extractParticlesFromOneMicrograph(MetaDataTable &MD,
 		}
 
 		TIMING_TIC(TIMING_PRE_IMG_OPS);
-		performPerImageOperations(Ipart, fn_output_img_root, my_current_nr_images + ipos, my_total_nr_images,
+		performPerImageOperations(Ipart, (dimensionality == 2) ? fn_write_root : fn_output_img_root,
+		                          my_current_nr_images + ipos, my_total_nr_images,
 		                          tilt_deg, psi_deg, all_avg, all_stddev, all_minval, all_maxval);
 		TIMING_TOC(TIMING_PRE_IMG_OPS);
 
@@ -1238,6 +1291,35 @@ void Preprocessing::extractParticlesFromOneMicrograph(MetaDataTable &MD,
 
 		ipos++;
 	}
+
+	if (fn_write_root != fn_output_img_root && ipos > 0)
+		copyStagedStack(fn_write_root + ".mrcs", fn_output_img_root + ".mrcs");
+}
+
+// Copy a stack written in node-local storage to its destination with large sequential writes, then remove it
+void Preprocessing::copyStagedStack(const FileName &fn_staged, const FileName &fn_dest)
+{
+	FILE *fin = fopen(fn_staged.c_str(), "rb");
+	if (fin == NULL)
+		REPORT_ERROR("Preprocessing: cannot read the temporary particle stack " + fn_staged);
+	FILE *fout = fopen(fn_dest.c_str(), "wb");
+	if (fout == NULL)
+	{
+		fclose(fin);
+		remove(fn_staged.c_str());
+		REPORT_ERROR("Preprocessing: cannot write particle stack " + fn_dest);
+	}
+	std::vector<char> buffer(16 << 20);
+	size_t n;
+	bool ok = true;
+	while ((n = fread(buffer.data(), 1, buffer.size(), fin)) > 0)
+		if (fwrite(buffer.data(), 1, n, fout) != n) { ok = false; break; }
+	if (ferror(fin)) ok = false;
+	fclose(fin);
+	if (fclose(fout) != 0) ok = false;
+	remove(fn_staged.c_str());
+	if (!ok)
+		REPORT_ERROR("Preprocessing: error writing particle stack " + fn_dest);
 }
 
 void Preprocessing::runOperateOnInputFile()
@@ -1385,13 +1467,44 @@ MetaDataTable Preprocessing::getCoordinateMetaDataTable(FileName fn_mic)
 
 	// To upgrade to ObsModel, the following no longer works.
 	// MDresult.read(fn_data, "particles", NULL, fn_post);
-	FOR_ALL_OBJECTS_IN_METADATA_TABLE(MDimg)
+	// Particles whose micrograph name contains fn_post, in the order of MDimg. The particles are grouped by
+	// micrograph name once, and the names (not all particles) are compared for each micrograph: the scan of all
+	// particles for every micrograph took hours for re-extracting millions of particles.
+	if (mdimg_mic_names.empty() && MDimg.numberOfObjects() > 0)
 	{
-		FileName fn_mic_in_particle_star;
-		MDimg.getValue(EMDL_MICROGRAPH_NAME, fn_mic_in_particle_star);
-		if (fn_mic_in_particle_star.contains(fn_post))
-			MDresult.addObject(MDimg.getObject(current_object));
+		std::unordered_map<std::string, long int> group_of_name;
+		FOR_ALL_OBJECTS_IN_METADATA_TABLE(MDimg)
+		{
+			FileName fn_mic_in_particle_star;
+			MDimg.getValue(EMDL_MICROGRAPH_NAME, fn_mic_in_particle_star);
+			auto it = group_of_name.find(fn_mic_in_particle_star);
+			long int igroup;
+			if (it == group_of_name.end())
+			{
+				igroup = mdimg_mic_names.size();
+				group_of_name[fn_mic_in_particle_star] = igroup;
+				mdimg_mic_names.push_back(fn_mic_in_particle_star);
+				mdimg_mic_particles.push_back(std::vector<long int>());
+			}
+			else
+				igroup = it->second;
+			mdimg_mic_particles[igroup].push_back(current_object);
+		}
 	}
+	std::vector<long int> my_particles;
+	int nr_matching_names = 0;
+	for (size_t igroup = 0; igroup < mdimg_mic_names.size(); igroup++)
+	{
+		if (mdimg_mic_names[igroup].find(fn_post) != std::string::npos)
+		{
+			my_particles.insert(my_particles.end(), mdimg_mic_particles[igroup].begin(), mdimg_mic_particles[igroup].end());
+			nr_matching_names++;
+		}
+	}
+	if (nr_matching_names > 1)
+		std::sort(my_particles.begin(), my_particles.end());
+	for (long int ipart : my_particles)
+		MDresult.addObject(MDimg.getObject(ipart));
 
 	RFLOAT mag2, dstep2, particle_angpix, rescale_fndata = 1.0;
     if (MDresult.numberOfObjects() > 0)
@@ -1406,7 +1519,9 @@ MetaDataTable Preprocessing::getCoordinateMetaDataTable(FileName fn_mic)
 			REPORT_ERROR("Preprocessing::initialise ERROR: input _data.star file does not contain rlnOriginX/YAngst for re-centering.");
 		}
 
-		RFLOAT xoff, yoff, zoff, rot, tilt, psi, xcoord, ycoord, zcoord, diffx, diffy, diffz;
+		// (offsets are set to 0 before reading them below: particles without rlnOriginX/Y/ZAngst, e.g. never refined,
+		// got uninitialised values or those of the previous particle)
+		RFLOAT xoff = 0., yoff = 0., zoff = 0., rot, tilt, psi, xcoord, ycoord, zcoord, diffx, diffy, diffz;
 		FOR_ALL_OBJECTS_IN_METADATA_TABLE(MDresult)
 		{
 			// Get the optics group for this particle
@@ -1436,6 +1551,7 @@ MetaDataTable Preprocessing::getCoordinateMetaDataTable(FileName fn_mic)
 				Matrix1D<RFLOAT>  my_projected_center(3);
 				my_projected_center.initZeros();
 
+				xoff = yoff = 0.; // particles without offsets (e.g. never refined)
 				MDresult.getValue(EMDL_ORIENT_ORIGIN_X_ANGSTROM, xoff);
 				MDresult.getValue(EMDL_ORIENT_ORIGIN_Y_ANGSTROM, yoff);
 
@@ -1484,6 +1600,7 @@ MetaDataTable Preprocessing::getCoordinateMetaDataTable(FileName fn_mic)
 				MDresult.setValue(EMDL_ORIENT_ORIGIN_Y_ANGSTROM, angpix * yoff);
 				if (do_contains_z)
 				{
+					zoff = 0.;
 					MDresult.getValue(EMDL_ORIENT_ORIGIN_Z_ANGSTROM, zoff);
 					zoff /= particle_angpix;
 					zoff -= ZZ(my_projected_center);

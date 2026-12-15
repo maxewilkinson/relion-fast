@@ -212,6 +212,27 @@ if(CUDA)
         endif ()
 
         add_definitions(-D_CUDA_ENABLED)
+
+        # Copy the CUDA runtime libraries next to the binaries (lib/cuda) and add that directory to their RPATH,
+        # so that the GUI and programs that do not use GPUs also run on nodes without a CUDA installation
+        # (otherwise: "error while loading shared libraries: libcudart.so.12"). Only the driver (libcuda.so) is
+        # needed for GPU work, and it is loaded when a program first uses a GPU.
+        option(BUNDLE_CUDA_RUNTIME "Copy the CUDA runtime libraries into lib/cuda of the build (and install) tree" ON)
+        if(BUNDLE_CUDA_RUNTIME AND NOT APPLE)
+            set(RELION_CUDA_BUNDLE_DIR "${CMAKE_BINARY_DIR}/lib/cuda")
+            foreach(cudalib cudart cufft curand cublas cublasLt)
+                file(GLOB cudalib_files "${CUDAToolkit_LIBRARY_DIR}/lib${cudalib}.so*")
+                if(cudalib_files)
+                    file(COPY ${cudalib_files} DESTINATION "${RELION_CUDA_BUNDLE_DIR}" FOLLOW_SYMLINK_CHAIN)
+                else()
+                    message(WARNING "BUNDLE_CUDA_RUNTIME: lib${cudalib}.so not found in ${CUDAToolkit_LIBRARY_DIR}")
+                endif()
+            endforeach()
+            list(APPEND CMAKE_BUILD_RPATH "\$ORIGIN/../lib/cuda")
+            list(APPEND CMAKE_INSTALL_RPATH "\$ORIGIN/../lib/cuda")
+            install(DIRECTORY "${RELION_CUDA_BUNDLE_DIR}" DESTINATION lib USE_SOURCE_PERMISSIONS)
+            message(STATUS "CUDA runtime libraries copied to ${RELION_CUDA_BUNDLE_DIR} (BUNDLE_CUDA_RUNTIME)")
+        endif()
     else()
         message("!! CUDA was enabled but CUDA >= 10.0 cannot be located. CUDA is set to OFF.")
         set(CUDA OFF)

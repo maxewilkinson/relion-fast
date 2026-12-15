@@ -18,6 +18,9 @@
  * author citations must be preserved.
  ***************************************************************************/
 #include "src/ml_optimiser_mpi.h"
+#ifdef _CUDA_ENABLED
+#include "src/acc/cuda/cuda_fast_expectation.h"
+#endif
 #include "src/ml_optimiser.h"
 #ifdef _CUDA_ENABLED
 	#include "src/acc/cuda/cuda_ml_optimiser.h"
@@ -96,6 +99,8 @@ void MlOptimiserMpi::finalise()
 
 void MlOptimiserMpi::initialise()
 {
+	fast_verb = (fast_mode && node->rank == 1) ? 1 : 0;
+
 
 #ifdef DEBUG
 	std::cerr<<"MlOptimiserMpi::initialise Entering"<<std::endl;
@@ -740,6 +745,15 @@ will still yield good performance and possibly a more stable execution. \n" << s
 	// number of threads
 	fftw_plan_with_nthreads(nr_threads);
 #endif
+#if defined(RELION_FAST_FFTW_THREADS) && !defined(MKLFFT)
+	// relion_refine_fast: the leader computes the solvent-corrected FSCs (3D FFTs) while all followers wait,
+	// so let it use its threads. The leader does not run any FFTs inside OpenMP regions.
+	if (fast_mode && node->isLeader() && nr_threads > 1)
+	{
+		if (fftw_init_threads() != 0)
+			fftw_plan_with_nthreads(nr_threads);
+	}
+#endif
 
 	MlOptimiser::initialiseGeneral(node->rank);
 
@@ -984,6 +998,9 @@ void MlOptimiserMpi::initialiseWorkLoad()
 
 void MlOptimiserMpi::expectation()
 {
+	double fx_t0 = MPI_Wtime(), fx_s0 = 0., fx_s1 = 0., fx_s2 = 0., fx_s3 = 0., fx_s4 = 0.;
+	if (fast_mode)
+		fast_iteration_counter++;
 #ifdef TIMING
 	timer.tic(TIMING_EXP_1);
 #endif
@@ -1014,7 +1031,10 @@ void MlOptimiserMpi::expectation()
 #endif
 	if (!node->isLeader())
 	{
+		double fx0 = MPI_Wtime();
 		MlOptimiser::expectationSetup();
+		if (fast_mode && node->rank == 1 && fastVerbose())
+			std::cout << " relion_refine_fast: expectationSetup= " << MPI_Wtime() - fx0 << " s" << std::endl;
 
 		mydata.MDimg.clear();
 
@@ -1082,7 +1102,12 @@ void MlOptimiserMpi::expectation()
 	// During gradient refinement only do this every 10 iterations
 	if (!((iter==1 && do_firstiter_cc) || do_always_cc) && !(do_skip_align && do_skip_rotate || do_only_sample_tilt) &&
        (do_auto_refine || !do_grad || iter % 10 == 0 || iter == nr_iter || iter <= 1))
+	{
+		double fx1 = MPI_Wtime();
 		calculateExpectedAngularErrors(0, n_trials_acc - 1);
+		if (fast_mode && node->rank == 1 && fastVerbose())
+			std::cout << " relion_refine_fast: calculateExpectedAngularErrors= " << MPI_Wtime() - fx1 << " s" << std::endl;
+	}
 
 #ifdef TIMING
 		timer.toc(TIMING_EXP_2);
@@ -1149,7 +1174,10 @@ void MlOptimiserMpi::expectation()
 #endif
 
 	// Wait until expected angular errors have been calculated
+	double fx2 = MPI_Wtime();
 	MPI_Barrier(MPI_COMM_WORLD);
+	if (fast_mode && node->rank == 1 && fastVerbose())
+		std::cout << " relion_refine_fast: barrier before job loop= " << MPI_Wtime() - fx2 << " s" << std::endl;
 #ifdef TIMING
 	timer.toc(TIMING_EXP_4a);
 #endif
@@ -1168,6 +1196,7 @@ void MlOptimiserMpi::expectation()
 
 	std::vector<size_t> allocationSizes;
 	MPI_Barrier(MPI_COMM_WORLD);
+	fx_s0 = MPI_Wtime();
 
 	if (do_gpu && ! node->isLeader())
 	{
@@ -1216,6 +1245,8 @@ void MlOptimiserMpi::expectation()
 
 			free = (float) free / (float)gpuDeviceShares[i];
 			size_t required_free = requested_free_gpu_memory + GPU_THREAD_MEMORY_OVERHEAD_MB*1000*1000*threadcountOnDevice[i];
+			if (fast_mode)
+				required_free += fastGpuReserveBytes(free);
 
 			if (free < required_free)
 			{
@@ -1570,6 +1601,7 @@ void MlOptimiserMpi::expectation()
 
 			// Followers do the real work (The follower does not need to know to which random_halfset he belongs)
 			// Start off with an empty job request
+			fx_s1 = MPI_Wtime();
 			JOB_FIRST = 0;
 			JOB_LAST = -1; // So that initial nr_particles (=JOB_LAST-JOB_FIRST+1) is zero!
 			JOB_NIMG = 0;
@@ -1695,6 +1727,12 @@ void MlOptimiserMpi::expectation()
 #if defined _CUDA_ENABLED || defined _HIP_ENABLED
 			if (do_gpu)
 			{
+				fx_s2 = MPI_Wtime();
+#ifdef _CUDA_ENABLED
+				if (fast_mode)
+					fastCudaFinaliseExpectation(this);
+#endif
+				fx_s3 = MPI_Wtime();
 				for (int i = 0; i < accDataBundles.size(); i ++)
 				{
 #ifdef TIMING
@@ -1738,6 +1776,7 @@ void MlOptimiserMpi::expectation()
 #ifdef TIMING
 		timer.tic(TIMING_EXP_8);
 #endif
+				fx_s4 = MPI_Wtime();
 				for (int i = 0; i < gpuOptimisers.size(); i ++)
 					delete (MlOptimiserAccGPU*) gpuOptimisers[i];
 
@@ -1916,6 +1955,10 @@ void MlOptimiserMpi::expectation()
 #ifdef DEBUG
 	std::cerr << "MlOptimiserMpi::expectation: done" << std::endl;
 #endif
+	if (fast_mode && node->rank == 1 && fastVerbose())
+		std::cout << " relion_refine_fast: expectation stages (rank 1): setup= " << fx_s0 - fx_t0 << " s, gpu-setup= " << fx_s1 - fx_s0
+		          << " s, job-loop= " << fx_s2 - fx_s1 << " s, finalise= " << fx_s3 - fx_s2 << " s, bp-download= " << fx_s4 - fx_s3
+		          << " s, cleanup= " << MPI_Wtime() - fx_s4 << " s" << std::endl;
 }
 
 void MlOptimiserMpi::combineAllWeightedSumsViaFile()
@@ -2470,6 +2513,16 @@ void MlOptimiserMpi::maximization()
 							}
 							else
 							{
+								if (fast_mode)
+									fastReconstruct(wsum_model.BPref[ith_recons],
+										mymodel.Iref[ith_recons],
+										gradient_refine ? 0: gridding_nr_iter,
+										do_map,
+										mymodel.tau2_class[ith_recons],
+										mymodel.tau2_fudge_factor,
+										wsum_model.pdf_class[iclass],
+										minres_map);
+								else
 								(wsum_model.BPref[ith_recons]).reconstruct(
 										mymodel.Iref[ith_recons],
 										gradient_refine ? 0: gridding_nr_iter,
@@ -2609,6 +2662,15 @@ void MlOptimiserMpi::maximization()
 								}
 								else
 								{
+									if (fast_mode)
+										fastReconstruct(wsum_model.BPref[ith_recons], mymodel.Iref[ith_recons],
+											gradient_refine ? 0: gridding_nr_iter,
+											do_map,
+											mymodel.tau2_class[ith_recons],
+											mymodel.tau2_fudge_factor,
+											wsum_model.pdf_class[iclass],
+											minres_map);
+									else
 									(wsum_model.BPref[ith_recons]).reconstruct(mymodel.Iref[ith_recons],
                                             gradient_refine ? 0: gridding_nr_iter,
 											do_map,
@@ -3252,7 +3314,13 @@ void MlOptimiserMpi::reconstructUnregularisedMapAndCalculateSolventCorrectedFSC(
 			}
 			else {
 				BackProjector BPextra(wsum_model.BPref[ibody]);
-				BPextra.reconstruct(Iunreg(), gridding_nr_iter, false, dummy);
+				double tr0 = MPI_Wtime();
+				if (fast_mode)
+					fastReconstruct(BPextra, Iunreg(), gridding_nr_iter, false, dummy);
+				else
+					BPextra.reconstruct(Iunreg(), gridding_nr_iter, false, dummy);
+				if (fast_mode && node->rank == 1 && fastVerbose())
+					std::cout << " relion_refine_fast: unregularised reconstruct= " << MPI_Wtime() - tr0 << " s (pad_size " << BPextra.pad_size << ", r_max " << BPextra.r_max << ")" << std::endl;
 			}
 
 			if (mymodel.nr_bodies > 1)
@@ -3278,7 +3346,18 @@ void MlOptimiserMpi::reconstructUnregularisedMapAndCalculateSolventCorrectedFSC(
 
 		MPI_Barrier(MPI_COMM_WORLD);
 
-		if (node->rank == 0) // Let's do this on the leader (hopefully it has more memory)
+		double tl0 = MPI_Wtime(), fast_tl4 = 0.;
+		// relion_refine_fast: the solvent-corrected FSC is computed on the GPU of reconstruct_rank1 (same algorithm,
+		// same random phases); everyone else waits for its broadcast, exactly as they wait for the leader otherwise.
+		int fsc_root = 0;
+#ifdef _CUDA_ENABLED
+		{
+			const char *env_fsc = getenv("RELION_FAST_GPU_FSC");
+			if (fast_mode && do_gpu && mymodel.nr_bodies == 1 && (env_fsc == NULL || atoi(env_fsc) != 0))
+				fsc_root = reconstruct_rank1;
+		}
+#endif
+		if (node->rank == fsc_root) // Let's do this on the leader (hopefully it has more memory)
 		{
 			if (mymodel.nr_bodies > 1)
 				std::cout << " Calculating solvent-corrected gold-standard FSC for " << ibody+1 << "th body ..."<< std::endl;
@@ -3304,16 +3383,32 @@ void MlOptimiserMpi::reconstructUnregularisedMapAndCalculateSolventCorrectedFSC(
 			}
 			fn_root1 += "_unfil.mrc";
 			fn_root2 += "_unfil.mrc";
+			bool fsc_done = false;
+#ifdef _CUDA_ENABLED
+			if (fsc_root != 0)
+			{
+				MultidimArray<RFLOAT> fsc_gpu;
+				if (fastCudaSolventCorrectedFSC(fn_root1, fn_root2, fn_mask, random_seed, iter, mymodel.pixel_size, true, fsc_gpu, fastCudaDevice(this)))
+				{
+					mymodel.fsc_halves_class[ibody] = fsc_gpu;
+					fsc_done = true;
+				}
+			}
+#endif
+			if (!fsc_done)
+			{
 			Iunreg1.read(fn_root1);
 			Iunreg2.read(fn_root2);
 			Iunreg1().setXmippOrigin();
 			Iunreg2().setXmippOrigin();
+			double tl1 = MPI_Wtime();
 
 			// Now do phase-randomisation FSC-correction for the solvent mask
 			MultidimArray<RFLOAT> fsc_unmasked, fsc_masked, fsc_random_masked, fsc_true;
 
 			// Calculate FSC of the unmasked maps
 			getFSC(Iunreg1(), Iunreg2(), fsc_unmasked);
+			double tl2 = MPI_Wtime();
 
 			Image<RFLOAT> Imask;
 			if (mymodel.nr_bodies > 1)
@@ -3328,6 +3423,7 @@ void MlOptimiserMpi::reconstructUnregularisedMapAndCalculateSolventCorrectedFSC(
 			Iunreg1() *= Imask();
 			Iunreg2() *= Imask();
 			getFSC(Iunreg1(), Iunreg2(), fsc_masked);
+			double tl3 = MPI_Wtime();
 
 			// To save memory re-read the same input maps again and randomize phases before masking
 			Iunreg1.read(fn_root1);
@@ -3354,6 +3450,7 @@ void MlOptimiserMpi::reconstructUnregularisedMapAndCalculateSolventCorrectedFSC(
 				RandomStream rng(random_seed, RANDOM_PHASES, iter);
 				randomizePhasesBeyond(Iunreg1(), randomize_at, &rng);
 				randomizePhasesBeyond(Iunreg2(), randomize_at, &rng);
+				fast_tl4 = MPI_Wtime();
 				// Mask randomized phases maps and calculated fsc_random_masked
 				Iunreg1() *= Imask();
 				Iunreg2() *= Imask();
@@ -3389,6 +3486,13 @@ void MlOptimiserMpi::reconstructUnregularisedMapAndCalculateSolventCorrectedFSC(
 				mymodel.fsc_halves_class[ibody] = fsc_unmasked;
 			}
 
+			if (fast_mode && fastVerbose())
+				std::cout << " relion_refine_fast: leader solvent-corrected FSC= " << MPI_Wtime() - tl0 << " s (read " << tl1 - tl0
+				          << ", fsc1 " << tl2 - tl1 << ", mask+fsc2 " << tl3 - tl2 << ", reread+randomise " << fast_tl4 - tl3 << ", rest " << MPI_Wtime() - fast_tl4 << ")" << std::endl;
+			} // end if (!fsc_done)
+			else if (fastVerbose())
+				std::cout << " relion_refine_fast: GPU solvent-corrected FSC (rank " << node->rank << ")= " << MPI_Wtime() - tl0 << " s" << std::endl;
+
 			// Set fsc_halves_class explicitly to zero beyond the current_size
 			for (int idx = mymodel.current_size / 2 + 1; idx < MULTIDIM_SIZE(mymodel.fsc_halves_class[ibody]); idx++)
 				DIRECT_A1D_ELEM(mymodel.fsc_halves_class[ibody], idx) = 0.;
@@ -3396,7 +3500,7 @@ void MlOptimiserMpi::reconstructUnregularisedMapAndCalculateSolventCorrectedFSC(
 		}
 
 		// Now the leader sends the fsc curve to everyone else
-		node->relion_MPI_Bcast(MULTIDIM_ARRAY(mymodel.fsc_halves_class[ibody]), MULTIDIM_SIZE(mymodel.fsc_halves_class[ibody]), MY_MPI_DOUBLE, 0, MPI_COMM_WORLD);
+		node->relion_MPI_Bcast(MULTIDIM_ARRAY(mymodel.fsc_halves_class[ibody]), MULTIDIM_SIZE(mymodel.fsc_halves_class[ibody]), MY_MPI_DOUBLE, fsc_root, MPI_COMM_WORLD);
 
 	} // end loop over all bodies
 }
@@ -3507,7 +3611,10 @@ void MlOptimiserMpi::readTemporaryDataAndWeightArraysAndReconstruct(int iclass, 
 	}
 
 	// Now perform the unregularized reconstruction
-	wsum_model.BPref[iclass].reconstruct(Iunreg(), gridding_nr_iter, false, dummy);
+	if (fast_mode)
+		fastReconstruct(wsum_model.BPref[iclass], Iunreg(), gridding_nr_iter, false, dummy);
+	else
+		wsum_model.BPref[iclass].reconstruct(Iunreg(), gridding_nr_iter, false, dummy);
 
 	if (mymodel.nr_bodies > 1)
 	{
@@ -3923,12 +4030,15 @@ void MlOptimiserMpi::iterate()
 			std::cerr << " WARNING: skipping randomisation of particle order because random_seed equals zero..." << std::endl;
 		}
 
+		double fast_t0 = MPI_Wtime();
 		expectation();
+		double fast_t1 = MPI_Wtime();
 #ifdef DEBUG
 		std::cerr << " finished expectation..." << std::endl;
 #endif
 
 		MPI_Barrier(MPI_COMM_WORLD);
+		double fast_s1 = MPI_Wtime();
 
 		if (do_skip_maximization)
 		{
@@ -3958,6 +4068,7 @@ void MlOptimiserMpi::iterate()
 #endif
 
 		MPI_Barrier(MPI_COMM_WORLD);
+		double fast_s2 = MPI_Wtime();
 
 		// Sjors & Shaoda Apr 2015
 		// This function does enforceHermitianSymmetry, applyHelicalSymmetry and applyPointGroupSymmetry sequentially.
@@ -3981,6 +4092,7 @@ void MlOptimiserMpi::iterate()
 			}
 		}
 		symmetriseReconstructions();
+		double fast_s3 = MPI_Wtime();
 
 		if ( (verb > 0) && (node->isLeader()) && (fn_local_symmetry_masks.size() != 0) && (fn_local_symmetry_operators.size() != 0) )
 			std::cout << " Applying local symmetry in real space..." << std::endl;
@@ -3993,12 +4105,14 @@ void MlOptimiserMpi::iterate()
 
 		// Inside iterative refinement: do FSC-calculation BEFORE the solvent flattening, otherwise over-estimation of resolution
 		// anyway, now that this is done inside BPref, there would be no other way...
+		double fast_s4 = MPI_Wtime(), fast_s5 = fast_s4;
 		if (do_split_random_halves)
 		{
 
 			// For asymmetric molecules, join 2 half-reconstructions at the lowest resolutions to prevent them from diverging orientations
 			if (low_resol_join_halves > 0.)
 				joinTwoHalvesAtLowResolution();
+			fast_s4 = MPI_Wtime();
 
 #ifdef DEBUG
 			std::cerr << " before compareHalves..." << std::endl;
@@ -4030,6 +4144,7 @@ void MlOptimiserMpi::iterate()
 				reconstructUnregularisedMapAndCalculateSolventCorrectedFSC();
 			else
 				compareTwoHalves();
+			fast_s5 = MPI_Wtime();
 #ifdef DEBUG
 			std::cerr << " after compareHalves..." << std::endl;
 #endif
@@ -4089,7 +4204,9 @@ void MlOptimiserMpi::iterate()
 		timer.tic(TIMING_MAX);
 #endif
 
+		double fast_t2 = MPI_Wtime();
 		maximization();
+		double fast_t3 = MPI_Wtime();
 
 		// Make sure all nodes have the same resolution, set the data_vs_prior array from half1 also for half2
 		// Because there is an if-statement on ave_Pmax to set the image size, also make sure this one is the same for both halves
@@ -4282,6 +4399,20 @@ void MlOptimiserMpi::iterate()
 #endif
 				std::cout << std::endl;
 			}
+		}
+
+		if (fast_mode && node->rank == 1)
+		{
+			double fast_t4 = MPI_Wtime();
+			std::cout << " relion_refine_fast: iteration " << iter << " wall times (rank " << node->rank << "): expectation= " << fast_t1 - fast_t0
+			          << " s, combine+symmetrise= " << fast_t2 - fast_t1 << " s, maximization= " << fast_t3 - fast_t2
+			          << " s, FSC/write/other= " << fast_t4 - fast_t3 << " s" << std::endl;
+		}
+		if (fast_mode && (node->rank == 1 || node->isLeader()) && fastVerbose())
+		{
+			std::cout << " relion_refine_fast: iteration " << iter << " detail (rank " << node->rank << "): barrier= " << fast_s1 - fast_t1
+			          << " s, combine= " << fast_s2 - fast_s1 << " s, symmetrise= " << fast_s3 - fast_s2 << " s, join-halves= " << fast_s4 - fast_s3
+			          << " s, unreg-reconstruct+FSC= " << fast_s5 - fast_s4 << " s, rest= " << fast_t2 - fast_s5 << " s" << std::endl;
 		}
 
 		if (do_auto_refine && has_converged)

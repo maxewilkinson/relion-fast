@@ -107,6 +107,7 @@ void AutoPicker::read(int argc, char **argv)
 	do_read_fom_maps = parser.checkOption("--read_fom_maps", "Skip probability calculations, re-read precalculated maps from disc");
 	do_optimise_scale = !parser.checkOption("--skip_optimise_scale", "Skip the optimisation of the micrograph scale for better prime factors in the FFTs. This runs slower, but at exactly the requested resolution.");
 	do_only_unfinished = parser.checkOption("--only_do_unfinished", "Only autopick those micrographs for which the coordinate file does not yet exist");
+	do_slurm_array = parser.checkOption("--slurm_array", "Run as one task of a SLURM job array: pick this task's part of the micrographs; the last task to finish writes the output files");
 	do_gpu = parser.checkOption("--gpu", "Use GPU acceleration when availiable");
 	gpu_ids = parser.getOption("--gpu", "Device ids for each MPI-thread","default");
 #if !defined _CUDA_ENABLED && !defined _HIP_ENABLED
@@ -275,6 +276,17 @@ void AutoPicker::initialise(int rank)
 	}
 
 	fn_ori_micrographs = fn_micrographs;
+
+	// SLURM array: only this task's part of the micrographs (all of them go into autopick.star and logfile.pdf)
+	slurm_array.initialise(do_slurm_array, fn_odir, verb);
+	if (slurm_array.active)
+	{
+		if (do_topaz_train)
+			REPORT_ERROR("--slurm_array cannot be used for topaz training (it is one task).");
+		long first, last;
+		slurm_array.block(fn_micrographs.size(), first, last);
+		fn_micrographs = std::vector<FileName>(fn_micrographs.begin() + first, fn_micrographs.begin() + last + 1);
+	}
 	// If we're continuing an old run, see which micrographs have not been finished yet...
 	if (do_only_unfinished)
 	{
@@ -293,6 +305,12 @@ void AutoPicker::initialise(int rank)
 	}
 
 	// If there is nothing to do, then go out of initialise
+	if (slurm_array.active && rank == 0)
+	{
+		if (slurm_array.task == 0 || verb > 0) slurm_array.printBlock(fn_ori_micrographs.size(), fn_micrographs.size(), "micrographs");
+	}
+	if (slurm_array.active && slurm_array.task > 0) verb = 0; // progress of the first task only
+
 	todo_anything = true;
 	if (fn_micrographs.size() == 0)
 	{
@@ -302,7 +320,7 @@ void AutoPicker::initialise(int rank)
 		return;
 	}
 
-	if (verb > 0)
+	if (verb > 0 && !slurm_array.active)
 	{
 		if((fn_micrographs.size() > 30 && do_write_fom_maps) && !no_fom_limit)
 		{
@@ -987,6 +1005,12 @@ void AutoPicker::run()
 		std::cout << " Autopicking ..." << std::endl;
 		init_progress_bar(fn_micrographs.size());
 		barstep = XMIPP_MAX(1, fn_micrographs.size() / 60);
+	}
+
+	if (useTopazBatches())
+	{
+		autoPickTopazBatches(0, (long)fn_micrographs.size() - 1, 0);
+		return;
 	}
 
 	FileName fn_olddir="";
@@ -3009,6 +3033,8 @@ void AutoPicker::autoPickTopazOneMicrograph(FileName &fn_mic, int rank)
 {
 	// Local filenames
 	FileName fn_local_mic, fn_local_pick, fn_script, fn_log;
+	// SLURM array: the tasks (on other nodes) share the job directory, so their files need other numbers
+	if (slurm_array.active) rank += 1000 * slurm_array.task;
 	fn_local_mic.compose("rank", rank, "mrc");
 	fn_local_pick.compose("rank", rank, "txt");
 	fn_local_mic = fn_odir + "proc/" + fn_local_mic;
@@ -3095,6 +3121,126 @@ void AutoPicker::autoPickTopazOneMicrograph(FileName &fn_mic, int rank)
 	if (std::remove(fn_local_mic.c_str())) REPORT_ERROR("ERROR: in removing file "+fn_local_mic);
 	if (std::remove(fn_local_pick.c_str())) REPORT_ERROR("ERROR: in removing file "+fn_local_pick);
 
+}
+
+bool AutoPicker::useTopazBatches()
+{
+	if (!do_topaz_extract || autopick_helical_segments) return false;
+	const char *env = getenv("RELION_TOPAZ_BATCH");
+	return !(env != NULL && atoi(env) <= 1);
+}
+
+void AutoPicker::autoPickTopazBatches(long first, long last, int rank)
+{
+	// Micrographs per topaz call: the coordinates are written after every call (progress, continuing stopped jobs),
+	// and the downscaled micrographs of one call are kept in proc/ meanwhile
+	const char *env = getenv("RELION_TOPAZ_BATCH");
+	const long chunk = (env != NULL && atoi(env) > 1) ? atoi(env) : 100;
+	// SLURM array: the tasks (on other nodes) share the job directory, so their files need other numbers
+	const int file_rank = rank + (slurm_array.active ? 1000 * slurm_array.task : 0);
+	const FileName fn_root = fn_odir + "proc/rank" + integerToString(file_rank, 6);
+	const FileName fn_local_pick = fn_root + ".txt", fn_script = fn_odir + "rank" + integerToString(file_rank, 6) + ".bash",
+	               fn_log = fn_odir + "rank" + integerToString(file_rank, 6) + ".log";
+	mktree(fn_odir + "proc");
+	const long nr_mics = last - first + 1;
+	FileName fn_olddir = "";
+
+	for (long c0 = first; c0 <= last; c0 += chunk)
+	{
+		if (pipeline_control_check_abort_job())
+			exit(RELION_EXIT_ABORTED);
+		const long c1 = XMIPP_MIN(last, c0 + chunk - 1);
+
+		// Downscale and normalise the micrographs (as for one micrograph); topaz names its picks by file name
+		std::map<std::string, long> mic_of_name;
+		std::vector<FileName> fn_local_mics;
+		for (long imic = c0; imic <= c1; imic++)
+		{
+			FileName fn_dir = getOutputRootName(fn_micrographs[imic]).beforeLastOf("/");
+			if (fn_dir != fn_olddir)
+			{
+				mktree(fn_dir);
+				fn_olddir = fn_dir;
+			}
+			const FileName fn_local_mic = fn_root + "_mic" + integerToString(imic - c0, 6) + ".mrc";
+			preprocessMicrographTopaz(fn_micrographs[imic], fn_local_mic, topaz_downscale);
+			fn_local_mics.push_back(fn_local_mic);
+			mic_of_name[fn_local_mic.afterLastOf("/").withoutExtension()] = imic;
+		}
+
+		std::ofstream fh(fn_script.c_str(), std::ios::out);
+		if (!fh) REPORT_ERROR("AutoPicker::autoPickTopazBatches cannot create file: " + fn_script);
+		fh << "#!" << fn_shell << std::endl;
+		fh << fn_topaz_exe << " extract ";
+		fh << " -t " << floatToString(topaz_threshold);
+		fh << " -r " << integerToString(topaz_radius);
+		fh << " -d " << integerToString(device_id);
+		fh << " -x " << integerToString(topaz_downscale);
+		if (topaz_model != "")
+			fh << " -m " << topaz_model;
+		fh << " -o " << fn_local_pick;
+		for (size_t i = 0; i < fn_local_mics.size(); i++)
+			fh << " " << fn_local_mics[i];
+		fh << " " << topaz_additional_args;
+		fh << std::endl;
+		fh.close();
+		if (verb > 0 && c0 == first)
+			std::cout << " + Topaz extract: one call per " << chunk << " micrographs (RELION_TOPAZ_BATCH), log in " << fn_log << std::endl;
+
+		remove(fn_local_pick.c_str());
+		std::string command = fn_shell + " " + fn_script + " >> " + fn_log + " 2>&1";
+		if (system(command.c_str()))
+			REPORT_ERROR("AutoPicker::autoPickTopazBatches: topaz extract failed for micrographs " + fn_micrographs[c0] +
+					" to " + fn_micrographs[c1] + "; see " + fn_log);
+
+		// Split the picks by micrograph (same values and order as with one call per micrograph; no downscaling
+		// here, as topaz has up-scaled the coordinates with -x)
+		std::ifstream fin(fn_local_pick.c_str());
+		if (fin.fail())
+			REPORT_ERROR("AutoPicker::autoPickTopazBatches ERROR: topaz wrote no output file " + fn_local_pick + "; see " + fn_log);
+		std::string line;
+		std::vector<std::string> words;
+		getline(fin, line, '\n');
+		tokenize(line, words);
+		int ncol = words.size(), icol = -1, xcol = -1, ycol = -1, scol = -1;
+		for (int i = 0; i < ncol; i++)
+		{
+			if (words[i].find("image_name") < words[i].length()) icol = i;
+			else if (words[i].find("x_coord") < words[i].length()) xcol = i;
+			else if (words[i].find("y_coord") < words[i].length()) ycol = i;
+			else if (words[i].find("score") < words[i].length()) scol = i;
+		}
+		if (icol < 0 || xcol < 0 || ycol < 0 || scol < 0)
+			REPORT_ERROR("AutoPicker::autoPickTopazBatches ERROR: topaz .txt file has unexpected header: " + fn_local_pick);
+		std::map<long, MetaDataTable> picks;
+		while (getline(fin, line, '\n'))
+		{
+			if (line.size() < 2) break;
+			words.clear();
+			tokenize(line, words);
+			std::map<std::string, long>::iterator it = mic_of_name.find(words[icol]);
+			if (it == mic_of_name.end())
+				REPORT_ERROR("AutoPicker::autoPickTopazBatches ERROR: unexpected image name " + words[icol] + " in " + fn_local_pick);
+			MetaDataTable &MDcoord = picks[it->second];
+			MDcoord.addObject();
+			MDcoord.setValue(EMDL_IMAGE_COORD_X, (RFLOAT)textToFloat(words[xcol]));
+			MDcoord.setValue(EMDL_IMAGE_COORD_Y, (RFLOAT)textToFloat(words[ycol]));
+			MDcoord.setValue(EMDL_PARTICLE_AUTOPICK_FOM, (RFLOAT)textToFloat(words[scol]));
+			MDcoord.setValue(EMDL_PARTICLE_CLASS, 0); // Dummy values to avoid problems in JoinStar
+			MDcoord.setValue(EMDL_ORIENT_PSI, 0.0);
+		}
+		fin.close();
+		for (std::map<long, MetaDataTable>::iterator it = picks.begin(); it != picks.end(); ++it)
+			if (it->second.numberOfObjects() > 0)
+				it->second.write(getOutputRootName(fn_micrographs[it->first]) + "_" + fn_out + ".star");
+
+		for (size_t i = 0; i < fn_local_mics.size(); i++)
+			remove(fn_local_mics[i].c_str());
+		remove(fn_local_pick.c_str());
+
+		if (verb > 0)
+			progress_bar(c1 - first + 1);
+	}
 }
 
 void AutoPicker::autoPickLoGOneMicrograph(FileName &fn_mic, long int imic)

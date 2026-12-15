@@ -840,6 +840,16 @@ public:
 	// Write the job submission script
 	bool saveJobSubmissionScript(std::string newfilename, std::string outputname, std::vector<std::string> commands, std::string &error_message);
 
+	// Cluster submission helpers: does this job (with its current options) run on GPUs; number of GPUs to request
+	// (XXXgpusXXX: 0 for jobs that do not use GPUs); number of SLURM array tasks (XXXarrayXXX, 1 = no array);
+	// queue name with "auto" resolved (gpu or cpu partition, short partitions for short wall times)
+	bool usesGpu();
+	int submissionGpuCount(std::string &error_message);
+	int submissionArrayTasks(std::string &error_message);
+	// Add --slurm_array to the command if the job is submitted as a SLURM array (false + error_message if not allowed)
+	bool addSlurmArrayArgument(std::string &command, std::string &error_message, const std::string &not_allowed_reason = "");
+	std::string submissionQueueName(int ngpu);
+
 	// Initialise pipeline stuff for each job, return outputname
 	void initialisePipeline(std::string &outputname, int job_counter);
 

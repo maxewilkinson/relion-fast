@@ -297,3 +297,5 @@ void MlOptimiserCuda::doThreadExpectationSomeParticles(int thread_id)
 #endif
 }
 
+#include "src/acc/acc_fast_expectation_impl.h"
+#include "src/acc/cuda/cuda_fast_reconstruct.cuh"

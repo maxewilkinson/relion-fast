@@ -36,13 +36,15 @@ int main(int argc, char *argv[])
 
 #if defined _CUDA_ENABLED || defined _HIP_ENABLED
 		std::stringstream didSs;
-		if (prm.do_gpu)
+		if (prm.do_gpu && prm.todo_anything)
 		{
 			didSs << "APr" << prm.getRank();
 			prm.deviceInitialise();
 		}
 
-		if (prm.do_gpu && !(prm.do_topaz_train || prm.do_topaz_extract))
+		if (!prm.todo_anything && !prm.do_topaz_train)
+			; // nothing (left) to pick
+		else if (prm.do_gpu && !(prm.do_topaz_train || prm.do_topaz_extract))
 		{
 			prm.gpuPicker = (void*) new AutoPickerAccGPU((AutoPickerMpi*)&prm, didSs.str().c_str());
 			((AutoPickerAccGPU*)prm.gpuPicker)->run();
@@ -60,8 +62,19 @@ int main(int argc, char *argv[])
 		}
 
 		MPI_Barrier(MPI_COMM_WORLD);
+		// SLURM array: only the last task to finish writes autopick.star and logfile.pdf
 		if (prm.getRank() == 0 && !prm.do_topaz_train)
-			prm.generatePDFLogfile();
+		{
+			if (!prm.slurm_array.active ||
+					prm.slurm_array.taskFinished(prm.fn_micrographs.size(), "micrographs", prm.fn_odir + prm.fn_out + ".star and logfile.pdf"))
+			{
+				if (prm.slurm_array.active) prm.verb = 1;
+				prm.generatePDFLogfile();
+				prm.slurm_array.cleanup();
+			}
+		}
+		else if (prm.getRank() != 0)
+			prm.slurm_array.followerDone();
 	}
 
 	catch (RelionError XE)

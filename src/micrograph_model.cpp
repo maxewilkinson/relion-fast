@@ -587,6 +587,25 @@ void Micrograph::setMovie(FileName fnMovie, FileName fnGain, RFLOAT binning)
 	this->fnGain = fnGain;
 }
 
+void Micrograph::setMovieFromHeader(FileName fnMovie, FileName fnGain, RFLOAT binning, int eer_upsampling, int eer_grouping,
+                                    int width, int height, int n_frames)
+{
+	if (model != NULL) delete model;
+	model = NULL;
+	clearFields();
+	this->eer_upsampling = eer_upsampling;
+	this->eer_grouping = eer_grouping;
+	this->width = width;
+	this->height = height;
+	this->n_frames = n_frames;
+	this->binning = binning;
+	globalShiftX.resize(n_frames, NOT_OBSERVED);
+	globalShiftY.resize(n_frames, NOT_OBSERVED);
+	this->fnMovie = fnMovie;
+	this->fnGain = fnGain;
+	ready = true;
+}
+
 void Micrograph::clearFields()
 {
 	width = 0;

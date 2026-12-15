@@ -18,6 +18,7 @@
  * author citations must be preserved.
  ***************************************************************************/
 #include <omp.h>
+#include <thread>
 
 #include "src/motioncorr_runner.h"
 #ifdef _CUDA_ENABLED
@@ -86,6 +87,7 @@ void MotioncorrRunner::read(int argc, char **argv, int rank)
 	n_threads = textToInteger(parser.getOption("--j", "Number of threads per movie (= process)", "1"));
 	max_io_threads = textToInteger(parser.getOption("--max_io_threads", "Limit the number of IO threads.", "-1"));
 	continue_old = parser.checkOption("--only_do_unfinished", "Only run motion correction for those micrographs for which there is not yet an output micrograph.");
+	do_slurm_array = parser.checkOption("--slurm_array", "(relion_run_motioncorr_fast only) Inside a SLURM array job: each array task corrects its part of the movies; the last task to finish writes the output STAR file and logfile.pdf");
 	do_at_most = textToInteger(parser.getOption("--do_at_most", "Only process at most this number of (unprocessed) micrographs.", "-1"));
 	grouping_for_ps = textToInteger(parser.getOption("--grouping_for_ps", "Group this number of frames and write summed power spectrum. -1 == do not write", "-1"));
 	ps_size = textToInteger(parser.getOption("--ps_size", "Output size of power spectrum", "512"));
@@ -330,6 +332,7 @@ void MotioncorrRunner::initialise()
 	// These are micrographs to be processed
 	fn_micrographs.clear();
 	optics_group_micrographs.clear();
+	process_input_index.clear();
 
 	bool warned = false;
 
@@ -378,6 +381,7 @@ void MotioncorrRunner::initialise()
 		{
 			fn_micrographs.push_back(fn_mic_given_all[imic]);
 			optics_group_micrographs.push_back(optics_group_given_all[imic]);
+			process_input_index.push_back(imic);
 		}
 
 		if (!ignore_this)
@@ -385,6 +389,30 @@ void MotioncorrRunner::initialise()
 			fn_ori_micrographs.push_back(fn_mic_given_all[imic]);
 			optics_group_ori_micrographs.push_back(optics_group_given_all[imic]);
 		}
+	}
+
+	// SLURM array: this task takes a contiguous part of the input list (the same in every task, and also when
+	// continuing a job), and corrects those of its movies that are still to be done
+	if (do_slurm_array && !fast_mode)
+		REPORT_ERROR("--slurm_array is only available in relion_run_motioncorr_fast(_mpi).");
+	slurm_array.initialise(do_slurm_array, fn_out, verb);
+	if (slurm_array.active)
+	{
+		long int array_first, array_last;
+		slurm_array.block(fn_mic_given_all.size(), array_first, array_last);
+		std::vector<FileName> keep_mics;
+		std::vector<int> keep_groups;
+		std::vector<long int> keep_index;
+		for (size_t j = 0; j < fn_micrographs.size(); j++)
+		{
+			if (process_input_index[j] < array_first || process_input_index[j] > array_last) continue;
+			keep_mics.push_back(fn_micrographs[j]);
+			keep_groups.push_back(optics_group_micrographs[j]);
+			keep_index.push_back(process_input_index[j]);
+		}
+		fn_micrographs = keep_mics;
+		optics_group_micrographs = keep_groups;
+		process_input_index = keep_index;
 	}
 
 	// Make all output directories if necessary
@@ -408,11 +436,21 @@ void MotioncorrRunner::initialise()
 			std::cout << " Using MOTIONCOR2 executable in: " << fn_motioncor2_exe << std::endl;
 		else if (do_own)
 			std::cout << " Using our own implementation based on MOTIONCOR2 algorithm" << std::endl;
+		if (slurm_array.active)
+		{
+			// Several tasks write to the same run.out: one line per task instead of the list of movies
+			slurm_array.printBlock(fn_mic_given_all.size(), fn_micrographs.size(), "movies");
+			// Only the first task shows a progress bar
+			if (slurm_array.task > 0) verb = 0;
+		}
+		else
+		{
 		std::cout << " to correct beam-induced motion for the following micrographs: " << std::endl;
 		if (continue_old)
 			std::cout << " (skipping all micrographs for which a corrected movie already exists) " << std::endl;
 		for(unsigned  int  i = 0; i < fn_micrographs.size(); ++i)
 			std::cout << "  * " << fn_micrographs[i] << std::endl;
+		}
 	}
 
 }
@@ -455,6 +493,16 @@ void MotioncorrRunner::prepareGainReference(bool write_gain)
 			REPORT_ERROR("--gain_flip must be 0, 1 or 2");
 
 		// Since this is called after initialise(), we can assume that fn_out directory is already present
+		if (slurm_array.active)
+		{
+			// SLURM array tasks start at different times: write a temporary file and rename it (atomic), so that
+			// no task reads a partly written gain reference
+			const FileName fn_tmp = fn_out + "gain_tmp_task" + integerToString(slurm_array.task) + ".mrc";
+			Iout.write(fn_tmp);
+			if (std::rename(fn_tmp.c_str(), fn_new_gain.c_str()) != 0)
+				REPORT_ERROR("Cannot rename " + fn_tmp + " to " + fn_new_gain);
+		}
+		else
 		Iout.write(fn_new_gain);
 		std::cout << "Applied rotation and/or flipping to the gain reference and saved to " << fn_new_gain << std::endl;
 	}
@@ -503,7 +551,14 @@ void MotioncorrRunner::run()
 		barstep = XMIPP_MAX(1, fn_micrographs.size() / 60);
 	}
 
-	for (long int imic = 0; imic < fn_micrographs.size(); imic++)
+	std::string why_not_fast;
+	const bool use_fast = fast_mode && fastSupported(why_not_fast);
+	if (fast_mode && !use_fast && verb > 0)
+		std::cout << " relion_run_motioncorr_fast: using the standard code because " << why_not_fast << std::endl;
+	if (use_fast && fn_micrographs.size() > 0)
+		runFast(0, fn_micrographs.size() - 1, 0);
+
+	for (long int imic = 0; imic < fn_micrographs.size() && !use_fast; imic++)
 	{
 		if (verb > 0 && imic % barstep == 0)
 			progress_bar(imic);
@@ -538,8 +593,17 @@ void MotioncorrRunner::run()
 	if (verb > 0)
 		progress_bar(fn_micrographs.size());
 
+	// SLURM array: the last task to finish writes the output files (and RELION_JOB_EXIT_SUCCESS)
+	if (slurm_array.active)
+	{
+		if (!arrayTaskFinished(fn_micrographs.size()))
+			return;
+		verb = 1;
+	}
+
 	// Make a logfile with the shifts in pdf format and write output STAR files
 	generateLogFilePDFAndWriteStarFiles();
+	slurm_array.cleanup();
 
 #ifdef TIMING
         MCtimer.printTimes(false);
@@ -918,11 +982,49 @@ void MotioncorrRunner::generateLogFilePDFAndWriteStarFiles()
 	MDavg.clear();
 	MDmov.clear();
 
+	// relion_run_motioncorr_fast: read the per-movie STAR files with many threads first (same values as below)
+	std::vector<char> fast_exists, fast_star;
+	std::vector<RFLOAT> fast_motion;
+	if (fast_mode)
+	{
+		const long int nm = fn_ori_micrographs.size();
+		fast_exists.assign(nm, 0); fast_star.assign(nm, 0); fast_motion.assign(3 * nm, 0.);
+		#pragma omp parallel for schedule(dynamic, 16) num_threads(XMIPP_MAX(n_threads, 16))
+		for (long int imic = 0; imic < nm; imic++)
+		{
+			FileName fn_avg = getOutputFileNames(fn_ori_micrographs[imic]);
+			if (!exists(fn_avg)) continue;
+			fast_exists[imic] = 1;
+			FileName fn_star = fn_avg.withoutExtension() + ".star";
+			if (!exists(fn_star)) continue;
+			fast_star[imic] = 1;
+			Micrograph mic(fn_star);
+			RFLOAT cutoff_frame = (dose_motionstats_cutoff - mic.pre_exposure) / mic.dose_per_frame;
+			RFLOAT sum_total = 0., sum_early = 0., sum_late = 0.;
+			RFLOAT x = 0., y = 0., xold = 0., yold = 0.;
+			for (RFLOAT frame = 1.; frame <= mic.getNframes(); frame+=1.)
+			{
+				if (mic.getShiftAt(frame, 0., 0., x, y, false, false) != 0)
+					continue;
+				if (frame >= 2.)
+				{
+					RFLOAT d = sqrt( (x-xold)*(x-xold) + (y-yold)*(y-yold) );
+					sum_total += d;
+					if (frame <= cutoff_frame) sum_early += d;
+					else sum_late += d;
+				}
+				xold = x;
+				yold = y;
+			}
+			fast_motion[3 * imic] = sum_total; fast_motion[3 * imic + 1] = sum_early; fast_motion[3 * imic + 2] = sum_late;
+		}
+	}
+
 	for (long int imic = 0; imic < fn_ori_micrographs.size(); imic++)
 	{
 		// For output STAR file
 		FileName fn_avg = getOutputFileNames(fn_ori_micrographs[imic]);
-		if (exists(fn_avg))
+		if (fast_mode ? fast_exists[imic] : exists(fn_avg))
 		{
 			MDavg.addObject();
 			if (do_dose_weighting && save_noDW)
@@ -950,7 +1052,16 @@ void MotioncorrRunner::generateLogFilePDFAndWriteStarFiles()
 			MDavg.setValue(EMDL_MICROGRAPH_METADATA_NAME, fn_avg.withoutExtension() + ".star");
 			MDavg.setValue(EMDL_IMAGE_OPTICS_GROUP, optics_group_ori_micrographs[imic]);
 			FileName fn_star = fn_avg.withoutExtension() + ".star";
-			if (exists(fn_star))
+			if (fast_mode)
+			{
+				if (fast_star[imic])
+				{
+					MDavg.setValue(EMDL_MICROGRAPH_ACCUM_MOTION_TOTAL, fast_motion[3 * imic]);
+					MDavg.setValue(EMDL_MICROGRAPH_ACCUM_MOTION_EARLY, fast_motion[3 * imic + 1]);
+					MDavg.setValue(EMDL_MICROGRAPH_ACCUM_MOTION_LATE, fast_motion[3 * imic + 2]);
+				}
+			}
+			else if (exists(fn_star))
 			{
 				Micrograph mic(fn_star);
 				RFLOAT cutoff_frame = (dose_motionstats_cutoff - mic.pre_exposure) / mic.dose_per_frame;
@@ -1070,6 +1181,7 @@ void MotioncorrRunner::generateLogFilePDFAndWriteStarFiles()
 
 		// Always calculate the new overall headers at the top of the PDF file
 		joinMultipleEPSIntoSinglePDF(fn_out + "header.pdf", all_fn_eps);
+		const std::vector<FileName> all_fn_eps_header = all_fn_eps;
 
 		// Combine all EPS into a single logfile.pdf
 		// Only loop over fn_micrographs, not fn_ori_micrographs, so only the new ones for do_at_most or only_do_unfinished
@@ -1082,6 +1194,35 @@ void MotioncorrRunner::generateLogFilePDFAndWriteStarFiles()
 				fn_prev = fn_micrographs[i].beforeLastOf("/");
 				all_fn_eps.push_back(fn_out + fn_prev+"/*.eps");
 			}
+		}
+
+		if (fast_mode)
+		{
+			// relion_run_motioncorr_fast: same files, fewer Ghostscript passes. logfile.pdf is made in one pass from the
+			// header plots, the previous all_batches.pdf (if any) and this batch's plots, at the same time as batch.pdf.
+			std::vector<FileName> fn_log_inputs = all_fn_eps_header;
+			const bool had_batches = exists(fn_out + "all_batches.pdf");
+			if (had_batches)
+			{
+				std::rename((fn_out + "all_batches.pdf").c_str(), (fn_out + "all_batches_prev.pdf").c_str());
+				fn_log_inputs.push_back(fn_out + "all_batches_prev.pdf");
+			}
+			for (size_t i = 0; i < all_fn_eps.size(); i++) fn_log_inputs.push_back(all_fn_eps[i]);
+			std::thread tlog([&]() { joinMultipleEPSIntoSinglePDF(fn_out + "logfile.pdf", fn_log_inputs); });
+			joinMultipleEPSIntoSinglePDF(fn_out + "batch.pdf", all_fn_eps);
+			tlog.join();
+			if (had_batches)
+			{
+				std::vector<FileName> fn_pdfs;
+				fn_pdfs.push_back(fn_out + "all_batches_prev.pdf");
+				fn_pdfs.push_back(fn_out + "batch.pdf");
+				concatenatePDFfiles(fn_out + "all_batches.pdf", fn_pdfs);
+				std::remove((fn_out + "all_batches_prev.pdf").c_str());
+			}
+			else
+				copy(fn_out + "batch.pdf", fn_out + "all_batches.pdf");
+			if (verb > 0) std::cout << " Done! Written: " << fn_out << "logfile.pdf" << std::endl;
+			return;
 		}
 
 		joinMultipleEPSIntoSinglePDF(fn_out + "batch.pdf", all_fn_eps);

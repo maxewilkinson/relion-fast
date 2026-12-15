@@ -35,6 +35,7 @@
 #include <src/jaz/single_particle/obs_model.h>
 #include <src/fftw.h>
 #include <src/time.h>
+#include <src/slurm_array.h>
 
 class Preprocessing
 {
@@ -73,6 +74,11 @@ public:
 	// Only extract particles when the STAR file for that micrograph doesn't exist yet
 	bool only_extract_unfinished;
 
+	// SLURM array (--slurm_array): this task extracts from its part of the micrographs; the last task joins the
+	// STAR files
+	bool do_slurm_array;
+	SlurmArray slurm_array;
+
 	// Skip gathering CTF information from the ctffind logfiles (e.g. when the info is already there from Gctf)?
 	bool do_skip_ctf_logfiles;
 
@@ -106,6 +112,14 @@ public:
 	// MetadataTable with all refined particle coordinates (given through fn_data)
 	MetaDataTable MDimg;
 	ObservationModel obsModelMic, obsModelPart;
+
+	// Copy a particle stack written to node-local storage to the output directory
+	void copyStagedStack(const FileName &fn_staged, const FileName &fn_dest);
+
+	// Particles of MDimg grouped by micrograph name (built on first use; names in order of first appearance),
+	// so that finding the particles of a micrograph does not scan all particles for every micrograph
+	std::vector<std::string> mdimg_mic_names;
+	std::vector<std::vector<long int> > mdimg_mic_particles;
 
 	// Filenames of all the coordinate files to use for particle extraction
 	std::vector<FileName> fn_coords;

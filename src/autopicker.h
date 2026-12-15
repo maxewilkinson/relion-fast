@@ -17,6 +17,7 @@
 #include <src/jaz/single_particle/obs_model.h>
 #include "src/ctf.h"
 #include "src/fftw.h"
+#include "src/slurm_array.h"
 #include "src/time.h"
 #include "src/mask.h"
 #include "src/macros.h"
@@ -246,6 +247,10 @@ public:
 	/// Only autopick those micrographs for which the coordinate file does not yet exist
 	bool do_only_unfinished;
 
+	// SLURM array (--slurm_array): this task picks its part of the micrographs; the last task writes autopick.star
+	bool do_slurm_array;
+	SlurmArray slurm_array;
+
 	// Is there any work to be done?
 	bool todo_anything;
 
@@ -415,6 +420,11 @@ public:
 	void preprocessMicrographTopaz(FileName fn_in, FileName fn_out, int downscale);
 	void trainTopaz();
 	void autoPickTopazOneMicrograph(FileName &fn_mic, int rank = 0);
+
+	// Topaz extract for micrographs first..last of fn_micrographs, with one topaz call per chunk of micrographs instead
+	// of one per micrograph (which starts python and loads the model every time). Same picks. Not for filaments.
+	bool useTopazBatches();
+	void autoPickTopazBatches(long first, long last, int rank);
 	void autoPickLoGOneMicrograph(FileName &fn_mic, long int imic);
 	void autoPickOneMicrograph(FileName &fn_mic, long int imic);
 

@@ -241,6 +241,21 @@ public:
 			bool do_bimodal_search_psi = false,
     		RFLOAT sigma_cutoff = 3., RFLOAT sigma_tilt_from_ninety = -1., RFLOAT sigma_psi_from_zero = -1.);
 
+    /* relion_refine_fast: identical results to selectOrientationsWithNonZeroPriorProbability, but uses direction
+     * vectors (and their symmetry mates) cached by prepareFastDirectionCache() instead of recomputing them for every
+     * particle. Falls back to the original for symmetry relaxation and multi-body (tilt-from-ninety) priors. */
+    std::vector<double> fast_dir_cache;   // per direction: (1 + nr_sym) x 3 doubles
+    long int fast_dir_cache_ndir = -1;
+    int fast_dir_cache_nsym = -1;
+    void prepareFastDirectionCache();
+    void selectOrientationsWithNonZeroPriorProbabilityFast(
+    		RFLOAT prior_rot, RFLOAT prior_tilt, RFLOAT prior_psi,
+    		RFLOAT sigma_rot, RFLOAT sigma_tilt, RFLOAT sigma_psi,
+    		std::vector<int> &pointer_dir_nonzeroprior, std::vector<RFLOAT> &directions_prior,
+    		std::vector<int> &pointer_psi_nonzeroprior, std::vector<RFLOAT> &psi_prior,
+			bool do_bimodal_search_psi = false,
+    		RFLOAT sigma_cutoff = 3., RFLOAT sigma_tilt_from_ninety = -1., RFLOAT sigma_psi_from_zero = -1.);
+
     void selectOrientationsWithNonZeroPriorProbabilityFor3DHelicalReconstruction(
     		RFLOAT prior_rot, RFLOAT prior_tilt, RFLOAT prior_psi,
     		RFLOAT sigma_rot, RFLOAT sigma_tilt, RFLOAT sigma_psi,
