@@ -44,9 +44,9 @@
 #include "src/error.h"
 #include "src/ml_optimiser.h"
 #include <chrono>
+#include "src/acc/cuda/cuda_fast_expectation.h" // (plain C++; also needed without CUDA for fastVerbose)
 #ifdef _CUDA_ENABLED
     #include "src/acc/cuda/cuda_ml_optimiser.h"
-    #include "src/acc/cuda/cuda_fast_expectation.h"
     #ifdef CUDA_PROFILING
         #include <nvtx3/nvToolsExt.h>
         #include <cuda_profiler_api.h>
@@ -3748,7 +3748,8 @@ void MlOptimiser::expectation()
             if (free < required_free)
             {
                 printf("WARNING: Ignoring required free GPU memory amount of %zu MB, due to space insufficiency.\n", required_free/1000000);
-                allocationSize = (double)free *0.7;
+                // (relion_refine_fast: its own engine needs most of the memory)
+                allocationSize = (double)free * (fast_mode ? 0.2 : 0.7);
             }
             else
                 allocationSize = free - required_free;

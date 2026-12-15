@@ -1,6 +1,7 @@
 #!/bin/bash
 #SBATCH --job-name=relion-fast-install
-#SBATCH --partition=cpushort,cpu
+#SBATCH --partition=gpushort,gpu
+#SBATCH --gres=gpu:1
 #SBATCH --cpus-per-task=16
 #SBATCH --mem=32G
 #SBATCH --time=2:00:00
@@ -13,7 +14,8 @@
 #   ctffind/     CTFFIND 4.1.14 (Linux binary from the Grigorieff lab)
 #   build/       RELION itself
 #
-# Run it from the RELION directory (the git clone), as a SLURM job or directly (e.g. in an interactive session):
+# Run it from the RELION directory (the git clone), as a SLURM job or directly in an interactive session on a GPU
+# node (the CUDA compiler is only installed on the GPU nodes):
 #     sbatch scripts/mskcc/install.sh          (log in install.log)
 #     bash scripts/mskcc/install.sh
 # It needs about 30-60 min and 25 GB of disk space, and internet access. Run it again to resume after a failure,
@@ -31,6 +33,10 @@ echo "=== Installing RELION in $ROOT on $(hostname -s) with $NPROC cores, $(date
 
 source /etc/profile.d/modules.sh 2> /dev/null || true
 module load gcc cuda openmpi miniforge3
+if ! command -v nvcc > /dev/null 2>&1; then
+	echo "The CUDA compiler (nvcc) was not found: run this on a GPU node (sbatch scripts/mskcc/install.sh does)." >&2
+	exit 1
+fi
 
 # Downloads of conda and pip go here rather than to your home directory (they are several GB)
 export CONDA_PKGS_DIRS=$ROOT/.conda-pkgs
@@ -72,15 +78,17 @@ else
 	echo "=== 3/5 CTFFIND ctffind/bin/ctffind exists"
 fi
 
-# 4. Configure (also downloads the model weights into torch-home/)
+# 4. Configure (also downloads the model weights into torch-home/). The compilers of the gcc module are given
+# explicitly: cmake would otherwise take the system's older /usr/bin/cc.
 mkdir -p torch-home build
 cd build
-if [ ! -f Makefile ]; then
-	echo "=== 4/5 Configuring the build (cmake) ..."
-	cmake .. -DCMAKE_BUILD_TYPE=Release -DCUDA=ON -DCUDA_ARCH=80 -DGUI=ON \
-		-DPYTHON_EXE_PATH="$ROOT/conda-env/bin/python" -DTORCH_HOME_PATH="$ROOT/torch-home"
-else
-	echo "=== 4/5 Build is configured"
+echo "=== 4/5 Configuring the build (cmake) ..."
+cmake .. -DCMAKE_C_COMPILER="$(command -v gcc)" -DCMAKE_CXX_COMPILER="$(command -v g++)" \
+	-DCMAKE_BUILD_TYPE=Release -DCUDA=ON -DCUDA_ARCH=80 -DGUI=ON \
+	-DPYTHON_EXE_PATH="$ROOT/conda-env/bin/python" -DTORCH_HOME_PATH="$ROOT/torch-home"
+if ! grep -q -- "-D_CUDA_ENABLED" src/apps/CMakeFiles/relion_lib.dir/flags.make; then
+	echo "cmake did not enable CUDA (see the cmake messages above)." >&2
+	exit 1
 fi
 
 # 5. Compile

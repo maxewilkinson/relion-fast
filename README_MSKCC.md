@@ -40,7 +40,7 @@ lab or project directory, not your home directory (its quota is small).
 cd /path/to/your/software                       # any directory with 25 GB free
 git clone -b fast-refine https://github.com/maxewilkinson/relion-fast.git
 cd relion-fast
-sbatch scripts/mskcc/install.sh                 # progress in install.log
+sbatch scripts/mskcc/install.sh                 # runs on a GPU node; progress in install.log
 ```
 
 When `install.log` ends with `=== Done`, add the line it prints to your `~/.bashrc` (and remove other RELION
@@ -52,7 +52,8 @@ source /path/to/your/software/relion-fast/scripts/mskcc/relion_env.sh
 
 To update later: `git pull` in that directory and `sbatch scripts/mskcc/install.sh` again (it only rebuilds RELION).
 If the script stops with an error, fix the cause (see `install.log`) and run it again; it continues where it stopped.
-`bash scripts/mskcc/install.sh` runs it without SLURM, e.g. in an interactive session with a few cores.
+`bash scripts/mskcc/install.sh` runs it without SLURM, in an interactive session on a GPU node (the CUDA compiler
+is only installed on the GPU nodes).
 
 What the script puts into the directory:
 

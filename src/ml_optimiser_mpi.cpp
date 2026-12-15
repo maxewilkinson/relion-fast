@@ -18,9 +18,7 @@
  * author citations must be preserved.
  ***************************************************************************/
 #include "src/ml_optimiser_mpi.h"
-#ifdef _CUDA_ENABLED
-#include "src/acc/cuda/cuda_fast_expectation.h"
-#endif
+#include "src/acc/cuda/cuda_fast_expectation.h" // (plain C++; also needed without CUDA for fastVerbose)
 #include "src/ml_optimiser.h"
 #ifdef _CUDA_ENABLED
 	#include "src/acc/cuda/cuda_ml_optimiser.h"
@@ -1252,7 +1250,8 @@ void MlOptimiserMpi::expectation()
 			{
 				printf("WARNING: Ignoring required free GPU memory amount of %zu MB, due to space insufficiency.\n", required_free/1000000);
 				#ifdef _CUDA_ENABLED
-					allocationSize = (double)free *0.7;
+					// (relion_refine_fast: its own engine needs most of the memory)
+					allocationSize = (double)free * (fast_mode ? 0.2 : 0.7);
 				#elif defined _HIP_ENABLED
 					allocationSize = (double)free *0.7;
 				#endif
@@ -1274,6 +1273,9 @@ void MlOptimiserMpi::expectation()
 
 			if (allocationSize < 200000000)
 				printf("WARNING: The available space on the GPU after initialization (%zu MB) might be insufficient for the expectation step.\n", allocationSize/1000000);
+			if (fast_mode && fastVerbose())
+				printf(" relion_refine_fast rank %d: GPU memory share %.2f GB (of %.2f GB, %d processes), custom allocator %.2f GB, fast engine %.2f GB\n",
+						node->rank, free / 1e9, total / 1e9, (int)gpuDeviceShares[i], allocationSize / 1e9, fast_gpu_reserve_bytes / 1e9);
 
 #ifdef PRINT_GPU_MEM_INFO
 			printf("INFO: Projector model size %dx%dx%d\n", (int)mymodel.PPref[0].data.xdim, (int)mymodel.PPref[0].data.ydim, (int)mymodel.PPref[0].data.zdim );
