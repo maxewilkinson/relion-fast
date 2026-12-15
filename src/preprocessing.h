@@ -78,6 +78,7 @@ public:
 	// STAR files
 	bool do_slurm_array;
 	SlurmArray slurm_array;
+	std::vector<long> slurm_array_mics; // the micrographs (indices in MDmics) of this task
 
 	// Skip gathering CTF information from the ctffind logfiles (e.g. when the info is already there from Gctf)?
 	bool do_skip_ctf_logfiles;

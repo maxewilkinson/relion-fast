@@ -50,14 +50,19 @@ void PreprocessingMpi::runExtractParticles()
 
 		// Each node until max_mpi_nodes does part of the work (SLURM array: of this task's part of the micrographs)
 		long int nr_mics = MDmics.numberOfObjects();
-		long int block_first, block_last;
-		slurm_array.block(nr_mics, block_first, block_last);
 		long int my_first_mic, my_last_mic;
 		int my_nr_nodes = XMIPP_MIN(max_mpi_nodes, node->size);
-		divide_equally(block_last - block_first + 1, my_nr_nodes, node->rank, my_first_mic, my_last_mic);
-		my_first_mic += block_first;
-		my_last_mic += block_first;
+		std::vector<bool> my_mics; // SLURM array: this process's micrographs, my_first_mic and my_last_mic count within slurm_array_mics
+		if (slurm_array.active)
+		{
+			divide_equally(slurm_array_mics.size(), my_nr_nodes, node->rank, my_first_mic, my_last_mic);
+			my_mics.resize(nr_mics, false);
+			for (long int i = my_first_mic; i <= my_last_mic; i++) my_mics[slurm_array_mics[i]] = true;
+		}
+		else
+			divide_equally(nr_mics, my_nr_nodes, node->rank, my_first_mic, my_last_mic);
 		my_nr_mics = my_last_mic - my_first_mic + 1;
+		long int my_count = 0; // (for the progress bar)
 		//std::cerr << " rank= " << node->rank << " my_first_mic= "<<my_first_mic<< " mylastmic= "<< my_last_mic<< " max_mpi_nodes= "<<max_mpi_nodes<<std::endl;
 
 		int barstep;
@@ -73,7 +78,7 @@ void PreprocessingMpi::runExtractParticles()
 		long int imic = 0;
 		FOR_ALL_OBJECTS_IN_METADATA_TABLE(MDmics)
 		{
-			if (imic >= my_first_mic && imic <= my_last_mic)
+			if (slurm_array.active ? (bool)my_mics[imic] : (imic >= my_first_mic && imic <= my_last_mic))
 			{
 
 				// Abort through the pipeline_control system
@@ -100,8 +105,9 @@ void PreprocessingMpi::runExtractParticles()
 					fn_olddir = fn_dir;
 				}
 
-				if (verb > 0 && (imic - my_first_mic) % barstep == 0)
-					progress_bar(imic - my_first_mic);
+				if (verb > 0 && my_count % barstep == 0)
+					progress_bar(my_count);
+				my_count++;
 
 				extractParticlesFromFieldOfView(fn_mic, imic);
 			}
@@ -117,9 +123,7 @@ void PreprocessingMpi::runExtractParticles()
 		if (verb > 0)
 			progress_bar(my_nr_mics);
 		// SLURM array: only the last task to finish joins the STAR files
-		long block_first, block_last;
-		slurm_array.block(MDmics.numberOfObjects(), block_first, block_last);
-		if (!slurm_array.active || slurm_array.taskFinished(block_last - block_first + 1, "micrographs",
+		if (!slurm_array.active || slurm_array.taskFinished(slurm_array_mics.size(), "micrographs",
 				fn_part_star + (fn_pick_star != "" ? " and " + fn_pick_star : "")))
 		{
 			if (slurm_array.active) verb = 1;

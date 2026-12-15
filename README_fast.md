@@ -237,10 +237,10 @@ STAR files that Bayesian polishing reads.
   reliably on our cluster (lost ORTE daemons, srun CPU binding errors). In the GUI: Running tab, **Number of SLURM
   array tasks** (see [Cluster set-up](#cluster-set-up-gui-defaults-and-slurm-submission)). On the command line:
   `--slurm_array` inside an array job, e.g. `sbatch --array=0-3 ... relion_run_motioncorr_fast ... --slurm_array`.
-  Each task corrects one contiguous part of the movie list (the same part when a job is continued); the last task
-  to finish writes `corrected_micrographs.star` and `logfile.pdf` and reports the end of the job to the pipeline.
-  If a task is stopped (wall-time limit, `scancel`), the job is marked as failed; continuing it corrects the movies
-  that are left.
+  Each task corrects one contiguous part of the movies that are still to be done; the last task to finish writes
+  `corrected_micrographs.star` and `logfile.pdf` and reports the end of the job to the pipeline. If a task is
+  stopped (wall-time limit, `scancel`, a node failure), the job is marked as failed; continuing it divides the
+  movies that are left evenly over the tasks.
 * If no GPU can be used (no GPU, or the CUDA driver fails), the fast binaries stop with an error rather than running
   the CPU code, which is about 100 times slower. `RELION_FAST_MOTIONCORR=0` runs the CPU code on purpose.
 
@@ -459,13 +459,17 @@ New fields and template variables:
 | Queue name `auto` | `XXXqueueXXX` | `RELION_QUEUE_AUTO_GPU` or `RELION_QUEUE_AUTO_CPU` (default gpu, cpu) depending on the GPUs; `RELION_QUEUE_AUTO_GPU_SHORT` / `_CPU_SHORT` (e.g. `gpushort,gpu`) if the wall time is at most `RELION_QUEUE_AUTO_SHORT_TIME`. The wall time is the extra field whose label mentions "time" (or `RELION_QSUB_TIME_EXTRA=<n>`). Jobs that fit the 2-h short partitions usually start much sooner (SLURM estimate for a 1-GPU job: 13:00 in gpushort,gpu against 18:40 in gpu). |
 | Number of SLURM array tasks (Motion correction, CTF estimation, Auto-picking, Particle extraction) | `XXXarrayXXX` (`0-<n-1>`), `XXXarraytasksXXX` | The job runs as n independent array tasks with the resources of the Running tab each (e.g. 4 tasks x 16 MPI processes). Templates without `XXXarrayXXX` get `#SBATCH --array=0-<n-1>` and `#SBATCH --open-mode=append` added after their `#SBATCH` lines; lines with `XXXarrayXXX` are left out for jobs that are not arrays. Motion correction needs the fast GPU version; not for topaz training. |
 
-Array tasks (`--slurm_array`, `src/slurm_array.h`): task k of n processes the k-th contiguous part of the input
-micrographs; when its part is done, it writes `<job>/.slurm_array_<id>/task<k>.done`. The task that finds all markers
+Array tasks (`--slurm_array`, `src/slurm_array.h`): task k of n processes the k-th contiguous part of the
+micrographs that are still to be done (all of them, or with `--only_do_unfinished` those without output files). The
+first task to start stores that list in `<job>/.slurm_array_<id>/todo` (written to a file of its own and hard-linked,
+so exactly one list wins and it is always complete), and every task divides the stored list, so that tasks that start
+later, when others have already processed micrographs, still agree on the division. When its part is done, a task
+writes `<job>/.slurm_array_<id>/task<k>.done`. The task that finds all markers
 (and claims the output with an exclusively created file, so that exactly one does) writes the joined output files
 (corrected_micrographs.star, micrographs_ctf.star, autopick.star, particles.star, logfile.pdf) and reports the end of
 the job to the pipeline; the other tasks end without RELION_JOB_EXIT_* files. A task that stops early never writes its
-marker: the template marks the job as failed, and continuing it processes only what is missing
-(`--only_do_unfinished`); the markers of the stopped run are removed when the continued job finishes.
+marker: the template marks the job as failed, and continuing it divides what is missing (`--only_do_unfinished`)
+evenly over the tasks of the new array; the files of the stopped run are removed when the continued job finishes.
 
 The template (`scripts/relion_slurm.sh`) also handles jobs that SLURM stops: at the wall-time limit or on
 `scancel`, SLURM sends SIGTERM only to the batch script and kills everything 30 s later, so the script runs RELION in

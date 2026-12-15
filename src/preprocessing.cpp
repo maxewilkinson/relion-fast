@@ -158,10 +158,20 @@ void Preprocessing::initialise()
 		slurm_array.initialise(do_slurm_array, fn_part_dir, verb);
 		if (slurm_array.active)
 		{
-			long first, last;
-			slurm_array.block(MDmics.numberOfObjects(), first, last);
+			// (with --only_do_unfinished: of the micrographs without a STAR file of extracted particles)
+			std::vector<long> todo;
+			long imic = 0;
+			FOR_ALL_OBJECTS_IN_METADATA_TABLE(MDmics)
+			{
+				FileName fn_mic;
+				MDmics.getValue(EMDL_MICROGRAPH_NAME, fn_mic);
+				if (!only_extract_unfinished || !exists(getOutputFileNameRoot(fn_mic) + "_extract.star"))
+					todo.push_back(imic);
+				imic++;
+			}
+			slurm_array_mics = slurm_array.part(todo, MDmics.numberOfObjects());
 			if (verb > 0)
-				slurm_array.printBlock(MDmics.numberOfObjects(), last - first + 1, "micrographs");
+				slurm_array.printPart("micrographs");
 			if (slurm_array.task > 0) verb = 0; // progress of the first task only
 		}
 
@@ -569,7 +579,7 @@ void Preprocessing::runExtractParticles()
 			progress_bar(imic);
 
 		// SLURM array: only this task's part of the micrographs
-		if (slurm_array.active && !slurm_array.inBlock(imic, nr_mics))
+		if (slurm_array.active && !std::binary_search(slurm_array_mics.begin(), slurm_array_mics.end(), imic))
 		{
 			imic++;
 			continue;
@@ -594,9 +604,7 @@ void Preprocessing::runExtractParticles()
 	// STAR file and are skipped)
 	if (slurm_array.active)
 	{
-		long first, last;
-		slurm_array.block(nr_mics, first, last);
-		if (!slurm_array.taskFinished(last - first + 1, "micrographs", fn_part_star + (fn_pick_star != "" ? " and " + fn_pick_star : "")))
+		if (!slurm_array.taskFinished(slurm_array_mics.size(), "micrographs", fn_part_star + (fn_pick_star != "" ? " and " + fn_pick_star : "")))
 			return;
 		verb = 1;
 	}

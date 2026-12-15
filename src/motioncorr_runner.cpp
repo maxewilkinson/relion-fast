@@ -391,21 +391,22 @@ void MotioncorrRunner::initialise()
 		}
 	}
 
-	// SLURM array: this task takes a contiguous part of the input list (the same in every task, and also when
-	// continuing a job), and corrects those of its movies that are still to be done
+	// SLURM array: this task corrects its part of the movies that are still to be done (src/slurm_array.h)
 	if (do_slurm_array && !fast_mode)
 		REPORT_ERROR("--slurm_array is only available in relion_run_motioncorr_fast(_mpi).");
 	slurm_array.initialise(do_slurm_array, fn_out, verb);
 	if (slurm_array.active)
 	{
-		long int array_first, array_last;
-		slurm_array.block(fn_mic_given_all.size(), array_first, array_last);
+		const std::vector<long> todo(process_input_index.begin(), process_input_index.end());
+		const std::vector<long> mine = slurm_array.part(todo, fn_mic_given_all.size());
+		std::vector<bool> is_mine(fn_mic_given_all.size(), false);
+		for (size_t i = 0; i < mine.size(); i++) is_mine[mine[i]] = true;
 		std::vector<FileName> keep_mics;
 		std::vector<int> keep_groups;
 		std::vector<long int> keep_index;
 		for (size_t j = 0; j < fn_micrographs.size(); j++)
 		{
-			if (process_input_index[j] < array_first || process_input_index[j] > array_last) continue;
+			if (!is_mine[process_input_index[j]]) continue;
 			keep_mics.push_back(fn_micrographs[j]);
 			keep_groups.push_back(optics_group_micrographs[j]);
 			keep_index.push_back(process_input_index[j]);
@@ -439,7 +440,7 @@ void MotioncorrRunner::initialise()
 		if (slurm_array.active)
 		{
 			// Several tasks write to the same run.out: one line per task instead of the list of movies
-			slurm_array.printBlock(fn_mic_given_all.size(), fn_micrographs.size(), "movies");
+			slurm_array.printPart("movies");
 			// Only the first task shows a progress bar
 			if (slurm_array.task > 0) verb = 0;
 		}

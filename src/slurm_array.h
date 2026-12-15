@@ -1,8 +1,12 @@
 /***************************************************************************
  *
  * SLURM job arrays for jobs that process micrographs (or movies) independently: every array task processes one
- * contiguous part of the input list, and the last task to finish writes the joined output files and reports the end
- * of the job to the pipeline (RELION_JOB_EXIT_SUCCESS). Used through --slurm_array.
+ * contiguous part of the items that are still to be done, and the last task to finish writes the joined output files
+ * and reports the end of the job to the pipeline (RELION_JOB_EXIT_SUCCESS). Used through --slurm_array.
+ *
+ * The first task to start stores the list of unfinished items in <job>/.slurm_array_<SLURM_ARRAY_JOB_ID>/todo, and
+ * all tasks divide that stored list, so that they agree on the division even if some start after others have already
+ * processed items. Continuing a job thus divides only the remaining items, evenly over all tasks.
  *
  * Tasks write a marker file <job>/.slurm_array_<SLURM_ARRAY_JOB_ID>/task<k>.done when their part is done. The task
  * that finds all markers claims the output with an exclusively created file (O_CREAT|O_EXCL), so that exactly one
@@ -29,19 +33,21 @@ public:
 	std::string job_id;
 	FileName fn_out;  // job directory (with trailing /)
 	time_t start;
+	long n_all, n_todo, n_mine; // set by part(): items in the input, still to be done when the array started, and for this task
 
-	SlurmArray(): requested(false), active(false), task(0), count(1), start(time(NULL)) {}
+	SlurmArray(): requested(false), active(false), task(0), count(1), start(time(NULL)), n_all(0), n_todo(0), n_mine(0) {}
 
 	// Read SLURM_ARRAY_TASK_ID/COUNT/MIN and SLURM_ARRAY_JOB_ID. Outside a SLURM array job, everything is processed
 	// as usual (a message says so if verb > 0).
 	void initialise(bool slurm_array_option, const FileName &fn_out_dir, int verb);
 
-	// Contiguous part [first, last] of n items for this task (all items if not active)
-	void block(long n, long &first, long &last) const;
-	bool inBlock(long i, long n) const;
+	// The items this task processes. todo: indices (into the input list of n items) of the items that this process
+	// found still to be done. Returns this task's contiguous part of the list stored by the first task (see above),
+	// without items that are done by now; all of todo if not active. Call from every process of every task.
+	std::vector<long> part(const std::vector<long> &todo, long n);
 
 	// Print which part of the input this task processes (items: e.g. "micrographs")
-	void printBlock(long n, long nr_to_do, const std::string &items) const;
+	void printPart(const std::string &items) const;
 
 	// Called by one process of each task (the MPI leader) when its part is done. Returns true for exactly one task,
 	// the last to finish, which must then write the joined output (outputs: their description, for messages), and

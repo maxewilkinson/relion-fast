@@ -6,6 +6,8 @@
 #include <cstdlib>
 #include <fstream>
 #include <iostream>
+#include <cerrno>
+#include <cstring>
 #include <fcntl.h>
 #include <unistd.h>
 #include <glob.h>
@@ -41,28 +43,97 @@ void SlurmArray::initialise(bool slurm_array_option, const FileName &fn_out_dir,
 	if (!active) { task = 0; count = 1; }
 }
 
-void SlurmArray::block(long n, long &first, long &last) const
+// Contiguous part [first, last] of n items for this task
+static void taskBlock(long n, int task, int count, long &first, long &last)
 {
-	if (!active) { first = 0; last = n - 1; return; }
 	first = (n * task) / count;
 	last = (n * (task + 1)) / count - 1;
 }
 
-bool SlurmArray::inBlock(long i, long n) const
+// The stored list: a line "<n> <number of items>", the item indices (one per line) and a line "end"
+static bool readTodoList(const FileName &fn, long n, std::vector<long> &list)
 {
-	long first, last;
-	block(n, first, last);
-	return i >= first && i <= last;
+	list.clear();
+	std::ifstream fh(fn.c_str());
+	if (!fh) return false;
+	long n_file, nr;
+	if (!(fh >> n_file >> nr) || n_file != n || nr < 0 || nr > n) return false;
+	list.resize(nr);
+	for (long i = 0; i < nr; i++)
+		if (!(fh >> list[i]) || list[i] < 0 || list[i] >= n) { list.clear(); return false; }
+	std::string end;
+	if (!(fh >> end) || end != "end") { list.clear(); return false; }
+	return true;
 }
 
-void SlurmArray::printBlock(long n, long nr_to_do, const std::string &items) const
+std::vector<long> SlurmArray::part(const std::vector<long> &todo, long n)
+{
+	n_all = n;
+	n_todo = n_mine = todo.size();
+	if (!active) return todo;
+
+	const FileName dir = fn_out + ".slurm_array_" + job_id + "/";
+	mktree(dir);
+	const FileName fn_list = dir + "todo";
+	std::vector<long> list;
+	bool have_list = readTodoList(fn_list, n, list);
+	if (!have_list)
+	{
+		// Write this process's list to a file of its own and link it to fn_list: the link fails if another process
+		// was first, and a linked list is always complete
+		char host[256] = {0};
+		gethostname(host, sizeof(host) - 1);
+		const FileName fn_tmp = fn_list + "." + host + "." + integerToString(getpid());
+		FILE *fh = fopen(fn_tmp.c_str(), "w");
+		if (fh != NULL)
+		{
+			fprintf(fh, "%ld %ld\n", n, (long)todo.size());
+			for (size_t i = 0; i < todo.size(); i++)
+				fprintf(fh, "%ld\n", todo[i]);
+			fprintf(fh, "end\n");
+			fflush(fh);
+			fsync(fileno(fh));
+			const bool written = !ferror(fh);
+			fclose(fh);
+			if (written && link(fn_tmp.c_str(), fn_list.c_str()) != 0 && errno != EEXIST)
+				std::cerr << " WARNING: --slurm_array cannot link " << fn_tmp << " to " << fn_list << ": " << strerror(errno) << std::endl;
+			remove(fn_tmp.c_str());
+		}
+		have_list = readTodoList(fn_list, n, list);
+	}
+
+	std::vector<bool> is_todo(n, false);
+	for (size_t i = 0; i < todo.size(); i++)
+		if (todo[i] >= 0 && todo[i] < n) is_todo[todo[i]] = true;
+	std::vector<long> mine;
+	long first, last;
+	if (have_list)
+	{
+		n_todo = list.size();
+		taskBlock(n_todo, task, count, first, last);
+		for (long j = first; j <= last; j++)
+			if (is_todo[list[j]]) mine.push_back(list[j]); // (not if done since the list was stored)
+	}
+	else
+	{
+		// No shared list (e.g. a file system without hard links): a contiguous part of the whole input
+		std::cerr << " WARNING: --slurm_array cannot share the list of unfinished items in " << dir
+		          << "; each task takes a fixed part of the whole input list instead." << std::endl;
+		taskBlock(n, task, count, first, last);
+		for (size_t i = 0; i < todo.size(); i++)
+			if (todo[i] >= first && todo[i] <= last) mine.push_back(todo[i]);
+	}
+	n_mine = mine.size();
+	return mine;
+}
+
+void SlurmArray::printPart(const std::string &items) const
 {
 	if (!active) return;
-	long first, last;
-	block(n, first, last);
-	std::cout << " SLURM array job " << job_id << ", task " << task + 1 << " of " << count << ": " << items << " "
-	          << first + 1 << " to " << last + 1 << " of " << n << ", " << nr_to_do << " to process"
-	          << (nr_to_do < last - first + 1 ? " (the others are done)" : "") << std::endl;
+	std::cout << " SLURM array job " << job_id << ", task " << task + 1 << " of " << count << ": " << n_mine << " of the "
+	          << n_todo << " " << items;
+	if (n_todo < n_all) std::cout << " still to be done (" << n_all << " in total)";
+	std::cout << std::endl;
 }
 
 bool SlurmArray::taskFinished(long nr_done, const std::string &items, const std::string &outputs,

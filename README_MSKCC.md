@@ -90,8 +90,8 @@ settings.
 * **SLURM arrays** (Motion correction, CTF estimation, Auto-picking, Particle extraction; Running tab, *Number of
   SLURM array tasks*): the job runs as n independent tasks, typically on n nodes, each with the resources of the
   Running tab, and each processing its part of the micrographs. The last task to finish writes the output STAR
-  files and `logfile.pdf`. If a task fails or runs out of time, the job is marked as failed; *Continue* processes
-  only what is missing. Topaz training always runs as one job.
+  files and `logfile.pdf`. If a task fails or runs out of time, the job is marked as failed; *Continue* divides
+  what is missing evenly over the tasks again. Topaz training always runs as one job.
 * **Fast refinement**: Compute tab, *Use fast refine binary?* (Yes by default). Iterations that the fast code does
   not support (e.g. multi-body, helical, CPU-only) automatically use the standard code. The output files and their
   meaning are the same as with standard RELION.

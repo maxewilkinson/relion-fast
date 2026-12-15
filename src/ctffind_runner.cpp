@@ -267,15 +267,11 @@ void CtffindRunner::initialise(bool is_leader)
 	fn_micrographs_ctf.clear();
 
 	bool warned = false;
-	slurm_array.initialise(do_slurm_array, fn_out, verb);
+	std::vector<long> process_index; // (index in the input of each micrograph to be processed)
 	for (long int imic = 0; imic < fn_mic_given_all.size(); imic++)
 	{
 		bool ignore_this = false;
 		bool process_this = true;
-
-		// SLURM array: only this task's part of the micrographs (all of them go into the output files)
-		if (slurm_array.active && !slurm_array.inBlock(imic, fn_mic_given_all.size()))
-			process_this = false;
 
 		if (continue_old)
 		{
@@ -308,6 +304,7 @@ void CtffindRunner::initialise(bool is_leader)
 			optics_group_micrographs.push_back(optics_group_given_all[imic]);
 			fn_micrographs.push_back(fn_mic_given_all[imic]);
 			fn_micrographs_ctf.push_back(fn_mic_ctf_given_all[imic]);
+			process_index.push_back(imic);
 		}
 
 		if (!ignore_this)
@@ -316,6 +313,27 @@ void CtffindRunner::initialise(bool is_leader)
 			fn_micrographs_all.push_back(fn_mic_given_all[imic]);
 			fn_micrographs_ctf_all.push_back(fn_mic_ctf_given_all[imic]);
 		}
+	}
+
+	// SLURM array: this task processes its part of the micrographs to be done (all of them go into the output files)
+	slurm_array.initialise(do_slurm_array, fn_out, verb);
+	if (slurm_array.active)
+	{
+		const std::vector<long> mine = slurm_array.part(process_index, fn_mic_given_all.size());
+		std::vector<bool> is_mine(fn_mic_given_all.size(), false);
+		for (size_t i = 0; i < mine.size(); i++) is_mine[mine[i]] = true;
+		std::vector<int> keep_groups;
+		std::vector<FileName> keep_mics, keep_mics_ctf;
+		for (size_t j = 0; j < process_index.size(); j++)
+		{
+			if (!is_mine[process_index[j]]) continue;
+			keep_groups.push_back(optics_group_micrographs[j]);
+			keep_mics.push_back(fn_micrographs[j]);
+			keep_mics_ctf.push_back(fn_micrographs_ctf[j]);
+		}
+		optics_group_micrographs = keep_groups;
+		fn_micrographs = keep_mics;
+		fn_micrographs_ctf = keep_mics_ctf;
 	}
 
 	if (is_leader && do_at_most >= 0)
@@ -356,7 +374,7 @@ void CtffindRunner::initialise(bool is_leader)
 
 	if (slurm_array.active && is_leader)
 	{
-		if (slurm_array.task == 0 || verb > 0) slurm_array.printBlock(fn_mic_given_all.size(), fn_micrographs.size(), "micrographs");
+		if (slurm_array.task == 0 || verb > 0) slurm_array.printPart("micrographs");
 		if (slurm_array.task > 0) verb = 0; // progress of the first task only
 	}
 	else if (verb > 0)

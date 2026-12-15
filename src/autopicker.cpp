@@ -277,37 +277,49 @@ void AutoPicker::initialise(int rank)
 
 	fn_ori_micrographs = fn_micrographs;
 
-	// SLURM array: only this task's part of the micrographs (all of them go into autopick.star and logfile.pdf)
 	slurm_array.initialise(do_slurm_array, fn_odir, verb);
-	if (slurm_array.active)
-	{
-		if (do_topaz_train)
-			REPORT_ERROR("--slurm_array cannot be used for topaz training (it is one task).");
-		long first, last;
-		slurm_array.block(fn_micrographs.size(), first, last);
-		fn_micrographs = std::vector<FileName>(fn_micrographs.begin() + first, fn_micrographs.begin() + last + 1);
-	}
+	if (slurm_array.active && do_topaz_train)
+		REPORT_ERROR("--slurm_array cannot be used for topaz training (it is one task).");
 	// If we're continuing an old run, see which micrographs have not been finished yet...
 	if (do_only_unfinished)
 	{
 		if (verb > 0)
 			std::cout << " + Skipping those micrographs for which coordinate file already exists" << std::endl;
 		std::vector<FileName> fns_todo;
+		std::vector<long> todo_index;
 		for (long int imic = 0; imic < fn_micrographs.size(); imic++)
 		{
 
 			FileName fn_tmp = getOutputRootName(fn_micrographs[imic]) + "_" + fn_out + ".star";
 			if (!exists(fn_tmp))
+			{
 				fns_todo.push_back(fn_micrographs[imic]);
+				todo_index.push_back(imic);
+			}
 		}
 
 		fn_micrographs = fns_todo;
+		// SLURM array: this task picks its part of the micrographs to be done (all go into autopick.star and logfile.pdf)
+		if (slurm_array.active)
+		{
+			fn_micrographs.clear();
+			const std::vector<long> mine = slurm_array.part(todo_index, fn_ori_micrographs.size());
+			for (size_t i = 0; i < mine.size(); i++) fn_micrographs.push_back(fn_ori_micrographs[mine[i]]);
+		}
+	}
+	else if (slurm_array.active)
+	{
+		std::vector<long> todo_index(fn_micrographs.size());
+		for (long int imic = 0; imic < fn_micrographs.size(); imic++) todo_index[imic] = imic;
+		const std::vector<long> mine = slurm_array.part(todo_index, fn_ori_micrographs.size());
+		fn_micrographs.clear();
+		for (size_t i = 0; i < mine.size(); i++) fn_micrographs.push_back(fn_ori_micrographs[mine[i]]);
 	}
 
 	// If there is nothing to do, then go out of initialise
 	if (slurm_array.active && rank == 0)
 	{
-		if (slurm_array.task == 0 || verb > 0) slurm_array.printBlock(fn_ori_micrographs.size(), fn_micrographs.size(), "micrographs");
+		if (slurm_array.task == 0 || verb > 0) slurm_array.printPart("micrographs");
 	}
 	if (slurm_array.active && slurm_array.task > 0) verb = 0; // progress of the first task only
 
