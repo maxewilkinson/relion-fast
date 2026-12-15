@@ -604,6 +604,7 @@ void getFourierTransformsAndCtfs(long int part_id,
                 RandomImage.hostAlloc();
                 RandomImage.cpToHost();
                 Mnoise.resize(img());
+                RandomImage.streamSync(); // the copy to the host is asynchronous (fix from genisvalentin/relion relion-opt, I16)
                 RandomImage.getHost(Mnoise);
                 softMaskOutsideMapForHelix(img(), mypsi_deg, mytilt_deg, my_mask_radius,
                                            (baseMLO->helical_tube_outer_diameter / (2. * my_pixel_size)),
@@ -2002,7 +2003,7 @@ void convertAllSquaredDifferencesToWeights(unsigned exp_ipass,
 	if (exp_ipass==0)
 		op.Mcoarse_significant.resizeNoCp(1,1,1, XSIZE(op.Mweight));
 
-	XFLOAT my_significant_weight;
+	XFLOAT my_significant_weight = 0.; // not used for non-CC coarse selection (fix from genisvalentin/relion relion-opt, I14)
 	op.significant_weight = 0.;
 
     RFLOAT my_pixel_size = baseMLO->mydata.getImagePixelSize(op.part_id);
