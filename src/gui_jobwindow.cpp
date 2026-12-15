@@ -803,6 +803,7 @@ void JobWindow::initialiseAutopickWindow()
     group5->begin();
 
     place("topaz_nr_particles", TOGGLE_DEACTIVATE);
+    place("topaz_workers", TOGGLE_DEACTIVATE);
     place("topaz_train_picks", TOGGLE_DEACTIVATE);
 
     group6 = new Fl_Group(WCOL0,  MENUHEIGHT, 550, 600-MENUHEIGHT, "");

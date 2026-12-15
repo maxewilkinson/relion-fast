@@ -273,6 +273,9 @@ private:
     static void cb_display(Fl_Widget*, void*);
     inline void cb_display_i();
 
+    static void cb_plot(Fl_Widget*, void*);
+    inline void cb_plot_i();
+
     inline void cb_toggle_continue_i();
 
     static void cb_run(Fl_Widget*, void*);

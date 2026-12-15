@@ -67,7 +67,61 @@
     #include "src/acc/cpu/cpu_ml_optimiser.h"
 #endif
 
+#ifdef __linux__
+#include <sys/resource.h>
+#endif
+
 #define NR_CLASS_MUTEXES 5
+
+// Print per-iteration resource usage: CPU RSS, GPU VRAM
+long MlOptimiser::getResidentMemoryMB()
+{
+	long rss_mb = 0;
+#ifdef __linux__
+	std::ifstream proc_status("/proc/self/status");
+	if (proc_status.is_open())
+	{
+		std::string line;
+		while (std::getline(proc_status, line))
+		{
+			if (line.compare(0, 6, "VmRSS:") == 0)
+			{
+				long rss_kb = 0;
+				sscanf(line.c_str(), "VmRSS: %ld", &rss_kb);
+				rss_mb = rss_kb / 1024;
+				break;
+			}
+		}
+	}
+#else
+	struct rusage usage;
+	if (getrusage(RUSAGE_SELF, &usage) == 0)
+		rss_mb = usage.ru_maxrss / (1024 * 1024); // macOS returns bytes
+#endif
+	return rss_mb;
+}
+
+void MlOptimiser::printResourceUsage()
+{
+	long rss_mb = getResidentMemoryMB();
+
+	std::cout << " Resource usage: CPU RAM= " << rss_mb << " MB";
+
+	// GPU VRAM via cudaMemGetInfo (only if GPU is active)
+#ifdef _CUDA_ENABLED
+	if (do_gpu)
+	{
+		size_t gpu_free = 0, gpu_total = 0;
+		if (cudaMemGetInfo(&gpu_free, &gpu_total) == cudaSuccess)
+		{
+			long gpu_used_mb = (long)(gpu_total - gpu_free) / (1024 * 1024);
+			long gpu_total_mb = (long)gpu_total / (1024 * 1024);
+			std::cout << ", GPU VRAM= " << gpu_used_mb << "/" << gpu_total_mb << " MB";
+		}
+	}
+#endif
+	std::cout << std::endl;
+}
 
 //Some global threads management variables
 static omp_lock_t global_mutex2[NR_CLASS_MUTEXES] = {};
@@ -3515,6 +3569,9 @@ void MlOptimiser::iterate()
         if (verb > 0)
             timer.printTimes(false);
 #endif
+
+        if (verb > 0)
+            printResourceUsage();
 
         if (1. / mymodel.current_resolution < abort_at_resolution)
         {
@@ -10206,6 +10263,35 @@ void MlOptimiser::checkConvergence(bool myverb)
                       << " degrees; and in offsets= " << current_changes_optimal_offsets
                       << " Angstroms (no gain for " << nr_iter_wo_large_hidden_variable_changes << " iter) "
                       << std::endl;
+        }
+
+        // Report FSC=0.143 resolution when solvent-corrected FSC is available
+        if (do_phase_random_fsc && MULTIDIM_SIZE(mymodel.fsc_halves_class[0]) > 1)
+        {
+            RFLOAT best_fsc143_angstrom = 999.;
+            for (int ibody = 0; ibody < mymodel.nr_bodies; ibody++)
+            {
+                int fsc143_shell = -1;
+                for (int i = 1; i < MULTIDIM_SIZE(mymodel.fsc_halves_class[ibody]); i++)
+                {
+                    if (DIRECT_A1D_ELEM(mymodel.fsc_halves_class[ibody], i) < 0.143)
+                    {
+                        fsc143_shell = i;
+                        break;
+                    }
+                }
+                if (fsc143_shell > 0)
+                {
+                    RFLOAT res_angstrom = mymodel.getResolutionAngstrom(fsc143_shell);
+                    if (res_angstrom < best_fsc143_angstrom)
+                        best_fsc143_angstrom = res_angstrom;
+                }
+            }
+            if (best_fsc143_angstrom < 999.)
+            {
+                std::cout << " Auto-refine: EstimatedResolution= " << best_fsc143_angstrom
+                          << " Angstroms (FSC=0.143, solvent-corrected)" << std::endl;
+            }
         }
 
         if (has_converged)

@@ -2984,6 +2984,17 @@ void AutoPicker::trainTopaz()
 	fh << std::endl;
 	fh.close();
 
+	// Log the topaz train command
+	std::ifstream fh_read(fn_script.c_str());
+	if (fh_read)
+	{
+		std::string line;
+		std::cout << " + Topaz train command:" << std::endl;
+		while (std::getline(fh_read, line))
+			std::cout << "   " << line << std::endl;
+		fh_read.close();
+	}
+
 	std::string command = fn_shell + " " + fn_script + " >> " + fn_log + " 2>&1";
 	if (system(command.c_str())) std::cerr << "WARNING: there was an error in executing: " << command << std::endl;
 
@@ -3043,6 +3054,20 @@ void AutoPicker::autoPickTopazOneMicrograph(FileName &fn_mic, int rank)
 	fh << " " << topaz_additional_args;
 	fh << std::endl;
 	fh.close();
+
+	// Log the topaz extract command
+	if (verb > 0)
+	{
+		std::ifstream fh_read(fn_script.c_str());
+		if (fh_read)
+		{
+			std::string line;
+			std::cout << " + Topaz extract command for " << fn_mic << ":" << std::endl;
+			while (std::getline(fh_read, line))
+				std::cout << "   " << line << std::endl;
+			fh_read.close();
+		}
+	}
 
 	// "&>" merges stdout and stderr but this is not POSIX comliant.
 	//  https://unix.stackexchange.com/questions/590694/posix-compliant-way-to-redirect-stdout-and-stderr-to-a-file

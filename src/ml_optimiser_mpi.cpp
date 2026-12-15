@@ -4246,6 +4246,44 @@ void MlOptimiserMpi::iterate()
 			timer.printTimes(false);
 #endif
 
+		// Gather resource usage from all ranks, print summary from rank 1
+		{
+			long my_rss_mb = getResidentMemoryMB();
+			std::vector<long> all_rss(node->size, 0);
+			MPI_Gather(&my_rss_mb, 1, MPI_LONG, all_rss.data(), 1, MPI_LONG, 1, MPI_COMM_WORLD);
+
+			if (node->rank == 1)
+			{
+				long total_rss_mb = 0;
+				long max_rss_mb = 0;
+				for (int r = 0; r < node->size; r++)
+				{
+					total_rss_mb += all_rss[r];
+					if (all_rss[r] > max_rss_mb)
+						max_rss_mb = all_rss[r];
+				}
+
+				std::cout << " Resource usage: this rank CPU RAM= " << my_rss_mb << " MB"
+				          << ", max/rank= " << max_rss_mb << " MB"
+				          << ", total= " << total_rss_mb / 1024 << "."
+				          << (total_rss_mb % 1024) * 10 / 1024 << " GB (" << node->size << " ranks)";
+
+#ifdef _CUDA_ENABLED
+				if (do_gpu)
+				{
+					size_t gpu_free = 0, gpu_total = 0;
+					if (cudaMemGetInfo(&gpu_free, &gpu_total) == cudaSuccess)
+					{
+						long gpu_used_mb = (long)(gpu_total - gpu_free) / (1024 * 1024);
+						long gpu_total_mb = (long)gpu_total / (1024 * 1024);
+						std::cout << ", GPU VRAM= " << gpu_used_mb << "/" << gpu_total_mb << " MB";
+					}
+				}
+#endif
+				std::cout << std::endl;
+			}
+		}
+
 		if (do_auto_refine && has_converged)
 			break;
 

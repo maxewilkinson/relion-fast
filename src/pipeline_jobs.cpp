@@ -19,6 +19,50 @@
  ***************************************************************************/
 #include "src/pipeline_jobs.h"
 
+// Return a short uppercase suffix for per-job-type environment variable overrides.
+// e.g. RELION_QSUB_NRMPI_MOTIONCORR, RELION_QSUB_NRTHREADS_REFINE3D, etc.
+static const char* jobTypeSuffix(int type)
+{
+	switch (type)
+	{
+	case PROC_IMPORT:       return "IMPORT";
+	case PROC_MOTIONCORR:   return "MOTIONCORR";
+	case PROC_CTFFIND:      return "CTFFIND";
+	case PROC_MANUALPICK:   return "MANUALPICK";
+	case PROC_AUTOPICK:     return "AUTOPICK";
+	case PROC_EXTRACT:      return "EXTRACT";
+	case PROC_CLASSSELECT:  return "CLASSSELECT";
+	case PROC_2DCLASS:      return "CLASS2D";
+	case PROC_3DCLASS:      return "CLASS3D";
+	case PROC_3DAUTO:       return "REFINE3D";
+	case PROC_MASKCREATE:   return "MASKCREATE";
+	case PROC_JOINSTAR:     return "JOINSTAR";
+	case PROC_SUBTRACT:     return "SUBTRACT";
+	case PROC_POST:         return "POST";
+	case PROC_RESMAP:       return "RESMAP";
+	case PROC_INIMODEL:     return "INIMODEL";
+	case PROC_MULTIBODY:    return "MULTIBODY";
+	case PROC_MOTIONREFINE: return "MOTIONREFINE";
+	case PROC_CTFREFINE:    return "CTFREFINE";
+	default:                return NULL;
+	}
+}
+
+// Look up an environment variable with optional per-job-type override.
+// Checks RELION_<base>_<JOBTYPE> first, then falls back to RELION_<base>.
+static const char* getJobEnv(const char *base, int job_type)
+{
+	const char *suffix = jobTypeSuffix(job_type);
+	if (suffix)
+	{
+		std::string specific = std::string("RELION_") + base + "_" + suffix;
+		const char *val = getenv(specific.c_str());
+		if (val) return val;
+	}
+	std::string global = std::string("RELION_") + base;
+	return getenv(global.c_str());
+}
+
 std::vector<Node> getOutputNodesRefine(std::string outputname, std::string jobtype, int iter, int K, int dim, int nr_bodies, bool _is_tomo)
 {
 	std::vector<Node> result;
@@ -570,7 +614,8 @@ bool RelionJob::saveJobSubmissionScript(std::string newfilename, std::string out
 		int nmpi = (joboptions.find("nr_mpi") != joboptions.end()) ? joboptions["nr_mpi"].getNumber(error_message) : 1;
 		if (error_message != "") return false;
 
-		int nthr = (joboptions.find("nr_threads") != joboptions.end()) ? joboptions["nr_threads"].getNumber(error_message) : 1;
+		int nthr = (joboptions.find("nr_threads") != joboptions.end()) ? joboptions["nr_threads"].getNumber(error_message) :
+		           (joboptions.find("do_topaz_train") != joboptions.end() && joboptions["do_topaz_train"].getBoolean()) ? joboptions["topaz_workers"].getNumber(error_message) : 1;
 		if (error_message != "") return false;
 
 		int ncores = nmpi * nthr;
@@ -706,9 +751,13 @@ bool RelionJob::prepareFinalCommand(std::string &outputname, std::vector<std::st
 	}
 
 	// Add the --pipeline_control argument to all relion_ programs
+	// (skip commands that already have it, to allow jobs to control which
+	// commands get pipeline_control and which do not)
 	for (int icom = 0; icom < commands.size(); icom++)
 	{
-		if ((commands[icom]).find("relion_") != std::string::npos)
+		if ((commands[icom]).find("relion_") != std::string::npos &&
+		    (commands[icom]).find("--pipeline_control") == std::string::npos &&
+		    (commands[icom]).find("--pipeline-control") == std::string::npos)
 		{
 			if (do_dash_for_python)
 				commands[icom] += " --pipeline-control " + outputname;
@@ -964,42 +1013,44 @@ void RelionJob::initialise(int _job_type)
 		REPORT_ERROR("ERROR: unrecognised job-type");
 
 	// Check for environment variable RELION_MPI_MAX and RELION_QSUB_NRMPI
+	// Per-job-type overrides: RELION_QSUB_NRMPI_MOTIONCORR, RELION_QSUB_NRMPI_REFINE3D, etc.
 	const char *mpi_max_input = getenv("RELION_MPI_MAX");
 	int mpi_max = (mpi_max_input == NULL) ? DEFAULTMPIMAX : textToInteger(mpi_max_input);
-	char * qsub_nrmpi_text = getenv("RELION_QSUB_NRMPI");
+	const char *qsub_nrmpi_text = getJobEnv("QSUB_NRMPI", type);
 	const char qsub_nrmpi_val = (qsub_nrmpi_text ? atoi(qsub_nrmpi_text) : DEFAULTNRMPI);
 	if (has_mpi)
 	{
-		joboptions["nr_mpi"] = JobOption("Number of MPI procs:", qsub_nrmpi_val , 1, mpi_max, 1, "Number of MPI nodes to use in parallel. When set to 1, MPI will not be used. The maximum can be set through the environment variable RELION_MPI_MAX.");
+		joboptions["nr_mpi"] = JobOption("Number of MPI procs:", qsub_nrmpi_val , 1, mpi_max, 1, "Number of MPI nodes to use in parallel. When set to 1, MPI will not be used. The maximum can be set through the environment variable RELION_MPI_MAX. Per-job-type override: RELION_QSUB_NRMPI_<JOBTYPE>.");
 	}
 
+	// Per-job-type overrides: RELION_QSUB_NRTHREADS_MOTIONCORR, etc.
 	const char *thread_max_input = getenv("RELION_THREAD_MAX");
 	int thread_max = (thread_max_input == NULL) ? DEFAULTTHREADMAX : textToInteger(thread_max_input);
-	char * qsub_nrthr_text = getenv("RELION_QSUB_NRTHREADS");
+	const char *qsub_nrthr_text = getJobEnv("QSUB_NRTHREADS", type);
 	const char qsub_nrthreads_val = (qsub_nrthr_text ? atoi(qsub_nrthr_text) : DEFAULTNRTHREADS);
 	if (has_thread)
 	{
 		joboptions["nr_threads"] = JobOption("Number of threads:", qsub_nrthreads_val, 1, thread_max, 1, "Number of shared-memory (POSIX) threads to use in parallel. \
-When set to 1, no multi-threading will be used. The maximum can be set through the environment variable RELION_THREAD_MAX.");
+When set to 1, no multi-threading will be used. The maximum can be set through the environment variable RELION_THREAD_MAX. Per-job-type override: RELION_QSUB_NRTHREADS_<JOBTYPE>.");
 	}
 
-	const char * use_queue_input = getenv("RELION_QUEUE_USE");
+	const char * use_queue_input = getJobEnv("QUEUE_USE", type);
 	bool use_queue = (use_queue_input == NULL) ? DEFAULTQUEUEUSE : textToBool(use_queue_input);
 	joboptions["do_queue"] = JobOption("Submit to queue?", use_queue, "If set to Yes, the job will be submit to a queue, otherwise \
-the job will be executed locally. Note that only MPI jobs may be sent to a queue. The default can be set through the environment variable RELION_QUEUE_USE.");
+the job will be executed locally. Note that only MPI jobs may be sent to a queue. The default can be set through the environment variable RELION_QUEUE_USE. Per-job-type override: RELION_QUEUE_USE_<JOBTYPE>.");
 
-	// Check for environment variable RELION_QUEUE_NAME
-	const char * default_queue = getenv("RELION_QUEUE_NAME");
+	// Check for environment variable RELION_QUEUE_NAME (per-job-type: RELION_QUEUE_NAME_MOTIONCORR, etc.)
+	const char * default_queue = getJobEnv("QUEUE_NAME", type);
 	if (default_queue==NULL)
 	{
 		default_queue = DEFAULTQUEUENAME;
 	}
 
 	// Need the std::string(), as otherwise it will be overloaded and passed as a boolean....
-	joboptions["queuename"] = JobOption("Queue name: ", std::string(default_queue), "Name of the queue to which to submit the job. The default name can be set through the environment variable RELION_QUEUE_NAME.");
+	joboptions["queuename"] = JobOption("Queue name: ", std::string(default_queue), "Name of the queue to which to submit the job. The default name can be set through the environment variable RELION_QUEUE_NAME. Per-job-type override: RELION_QUEUE_NAME_<JOBTYPE>.");
 
-	// Check for environment variable RELION_QSUB_COMMAND
-	const char * default_command = getenv("RELION_QSUB_COMMAND");
+	// Check for environment variable RELION_QSUB_COMMAND (per-job-type: RELION_QSUB_COMMAND_MOTIONCORR, etc.)
+	const char * default_command = getJobEnv("QSUB_COMMAND", type);
 	if (default_command==NULL)
 	{
 		default_command = DEFAULTQSUBCOMMAND;
@@ -1007,7 +1058,7 @@ the job will be executed locally. Note that only MPI jobs may be sent to a queue
 
 	joboptions["qsub"] = JobOption("Queue submit command:", std::string(default_command), "Name of the command used to submit scripts to the queue, e.g. qsub or bsub.\n\n\
 Note that the person who installed RELION should have made a custom script for your cluster/queue setup. Check this is the case \
-(or create your own script following the RELION Wiki) if you have trouble submitting jobs. The default command can be set through the environment variable RELION_QSUB_COMMAND.");
+(or create your own script following the RELION Wiki) if you have trouble submitting jobs. The default command can be set through the environment variable RELION_QSUB_COMMAND. Per-job-type override: RELION_QSUB_COMMAND_<JOBTYPE>.");
 
 	// additional options that may be set through environment variables RELION_QSUB_EXTRAi and RELION_QSUB_EXTRAi (for more flexibility)
 	char * extra_count_text = getenv("RELION_QSUB_EXTRA_COUNT");
@@ -1042,8 +1093,8 @@ Note that the person who installed RELION should have made a custom script for y
 		}
 	}
 
-	// Check for environment variable RELION_QSUB_TEMPLATE
-	char * default_location = getenv("RELION_QSUB_TEMPLATE");
+	// Check for environment variable RELION_QSUB_TEMPLATE (per-job-type: RELION_QSUB_TEMPLATE_MOTIONCORR, etc.)
+	const char * default_location = getJobEnv("QSUB_TEMPLATE", type);
 	char default_qsub[] = DEFAULTQSUBLOCATION;
 	if (default_location == NULL)
 	{
@@ -2000,6 +2051,7 @@ void RelionJob::initialiseAutopickJob()
 	joboptions["do_topaz_pick"] = JobOption("Perform topaz picking?", false, "Set this option to Yes if you want to use a topaz model for autopicking.");
     joboptions["topaz_particle_diameter"] = JobOption("Particle diameter (A) ", -1, 0, 2000, 20, "Diameter of the particle (to be used to infer topaz downscale factor and particle radius)");
 	joboptions["topaz_nr_particles"] = JobOption("Nr of particles per micrograph: ", -1, 0, 2000, 20, "Expected average number of particles per micrograph");
+	joboptions["topaz_workers"] = JobOption("Topaz training workers:", 1, 1, 16, 1, "Number of parallel workers for Topaz training. This sets both the number of PyTorch threads (--num-threads) and data-loading workers (--num-workers) for the topaz train command. Higher values speed up training but use more CPU/RAM. This only affects training; picking is parallelised through MPI instead.");
 	joboptions["topaz_model"] = JobOption("Trained topaz model: ", "", "SAV Files (*.sav)", ".", "Trained topaz model for topaz-based picking. Use on job for training and a next job for picking. Leave this empty to use the default (general) model.");
 	joboptions["fn_topaz_exe"]= JobOption("Topaz executable:", std::string("relion_python_topaz"), "Executable for running topaz. The default relion_python_topaz gets installed automatically through conda in a typical relion install. Only change this if this executable gives you problems.");
     joboptions["do_topaz_filaments"] = JobOption("Pick filaments?", false, "If set to Yes, this option will activate the -f option in our modified version of topaz that can pick filaments, as described in Lovestam & Scheres, Faraday Discussions 2022");
@@ -2329,6 +2381,8 @@ bool RelionJob::getCommandsAutopickJob(std::string &outputname, std::vector<std:
 				if (joboptions["topaz_nr_particles"].getNumber(error_message) > 0.)
 					command += " --topaz_nr_particles " + joboptions["topaz_nr_particles"].getString();
 				if (error_message != "") return false;
+
+				command += " --topaz_workers " + joboptions["topaz_workers"].getString();
 
 				if (joboptions["do_topaz_train_parts"].getBoolean())
 				{
@@ -3645,18 +3699,11 @@ bool RelionJob::getCommandsInimodelJob(std::string &outputname, std::vector<std:
 	// Other arguments
 	command += " " + joboptions["other_args"].getString();
 
-	commands.push_back(command);
-
-	// Quickly remove RELION_JOB_EXIT_SUCCESS
-	std::string command0 = "rm -f " + outputname + RELION_JOB_EXIT_SUCCESS;
-	commands.push_back(command0);
-
-
+	// Build the post-processing command for align_symmetry
 	FileName fn_model;
 	fn_model.compose(outputname + fn_run + "_it", total_nr_iter,"",3);
 	fn_model+="_model.star";
 
-	// Align with symmetry axes and apply symmetry
 	std::string command2 = "`which relion_align_symmetry`";
 	command2 += " --i " + fn_model;
 	command2 += " --o " + outputname + "initial_model.mrc";
@@ -3670,9 +3717,18 @@ bool RelionJob::getCommandsInimodelJob(std::string &outputname, std::vector<std:
 		command2 += " --sym C1 ";
 	}
 	command2 += " --apply_sym --select_largest_class ";
+
+	// Do NOT give relion_refine --pipeline_control for the initial model job:
+	// it would write RELION_JOB_EXIT_SUCCESS on completion, and the GUI would
+	// mark the job as finished before relion_align_symmetry has run (race
+	// condition on SLURM with network filesystem metadata caching).
+	// Adding a no-op --pipeline_control flag prevents prepareFinalCommand from
+	// adding a real one (it skips commands that already have the flag).
+	command += " --pipeline_control \"\"";
+	commands.push_back(command);
+
 	commands.push_back(command2);
 
-	// And re-introduce RELION_JOB_EXIT_SUCCESS
 	std::string commandF = "touch " + outputname + RELION_JOB_EXIT_SUCCESS;
 	commands.push_back(commandF);
 

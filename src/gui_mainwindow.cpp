@@ -20,6 +20,7 @@
 
 
 #include "src/gui_mainwindow.h"
+#include "src/gui_plot_widget.h"
 #include "src/gui_background.xpm"
 
 /*
@@ -245,6 +246,8 @@ NoteEditorWindow::NoteEditorWindow(int w, int h, const char* title, FileName _fn
 	allow_save = _allow_save;
 	editor = new Fl_Text_Editor(0, 0, w, h-50);
 	editor->wrap_mode(Fl_Text_Display::WRAP_AT_BOUNDS,10);
+	editor->textfont(FL_COURIER);
+	editor->textsize(12);
 	textbuff_note = new Fl_Text_Buffer;
 	editor->buffer(textbuff_note);
 	textbuff_note->transcoding_warning_action=NULL;
@@ -701,6 +704,7 @@ GuiMainWindow::GuiMainWindow(int w, int h, const char* title, FileName fn_pipe,
 	menubar2 = new Fl_Menu_Bar(XJOBCOL1+87, GUIHEIGHT_EXT_START, 95, MENUHEIGHT);
 	menubar2->color(GUI_BUTTON_COLOR);
 	menubar2->add("Job actions/Edit Note", 0, cb_edit_note, this);
+	menubar2->add("Job actions/Plot", 0, cb_plot, this);
 	if (!maingui_do_read_only)
 	{
 		menubar2->add("Job actions/Alias", 0, cb_set_alias, this);
@@ -1570,6 +1574,36 @@ void GuiMainWindow::cb_display_i()
 {
         std::string command = " relion_display --gui &" ;
         int res = system(command.c_str());
+}
+
+void GuiMainWindow::cb_plot(Fl_Widget* o, void* v)
+{
+	GuiMainWindow* T=(GuiMainWindow*)v;
+	T->cb_plot_i();
+}
+
+void GuiMainWindow::cb_plot_i()
+{
+	if (current_job < 0)
+	{
+		fl_message("Select a job first.");
+		return;
+	}
+
+	std::string job_dir = pipeline.processList[current_job].name;
+	if (!job_dir.empty() && job_dir.back() != '/')
+		job_dir += "/";
+
+	PlotWindow* pw = new PlotWindow(700, 450, "RELION Plot");
+	if (!pw->loadJobData(job_dir))
+	{
+		delete pw;
+		fl_message("No plottable data found for this job.\n\n"
+		           "Plot works with Auto-refine (resolution convergence)\n"
+		           "and 2D/3D Classification (class distributions).");
+		return;
+	}
+	pw->show();
 }
 
 void GuiMainWindow::cb_toggle_continue_i()

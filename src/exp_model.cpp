@@ -908,13 +908,22 @@ bool Experiment::read(FileName fn_exp, FileName fn_tomo, FileName fn_motion,
 		long nr_read = 0;
 #endif
 		// allocate 1 block of memory
-		particles.reserve(MDimg.numberOfObjects());
+		long int nr_parts_total = MDimg.numberOfObjects();
+		particles.reserve(nr_parts_total);
+
+		long int preread_barstep = 0;
+		if (do_preread_images && verb > 0)
+		{
+			std::cout << " Pre-reading " << nr_parts_total << " particle images into RAM ..." << std::endl;
+			init_progress_bar(nr_parts_total);
+			preread_barstep = XMIPP_MAX(1, nr_parts_total / 120);
+		}
 
         Tomogram tomogram;
         FileName prev_tomo_name = "";
 
 		// Now Loop over all objects in the metadata file and fill the logical tree of the experiment
-		for (long int part_id = 0; part_id < MDimg.numberOfObjects(); part_id++)
+		for (long int part_id = 0; part_id < nr_parts_total; part_id++)
 		{
 			// Get the optics group of this particle
 			int optics_group = obsModel.getOpticsGroup(MDimg, part_id);
@@ -1056,6 +1065,8 @@ bool Experiment::read(FileName fn_exp, FileName fn_tomo, FileName fn_motion,
                     img().setXmippOrigin();
                     particles[part_id].img = img();
     			}
+                if (verb > 0 && preread_barstep > 0 && part_id % preread_barstep == 0)
+                    progress_bar(part_id);
             }
 
 #ifdef DEBUG_READ
@@ -1066,6 +1077,9 @@ bool Experiment::read(FileName fn_exp, FileName fn_tomo, FileName fn_motion,
 			nr_read++;
 #endif
 		} // end loop over all objects in MDimg (part_id)
+
+		if (do_preread_images && verb > 0)
+			progress_bar(nr_parts_total);
 
 #ifdef DEBUG_READ
 		timer.toc(tfill);

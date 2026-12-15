@@ -1088,6 +1088,12 @@ public:
 	 */
 	void updateCurrentResolution();
 
+	// Get resident memory (RSS) of this process in MB
+	long getResidentMemoryMB();
+
+	// Print per-iteration resource usage (CPU RSS, GPU VRAM)
+	void printResourceUsage();
+
 	/* Update the current and coarse image size
 	 *  and precalculates a 2D Fourier-space array with pointers to the resolution of each point in a FFTW-centered array
 	 */
