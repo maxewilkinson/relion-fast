@@ -403,6 +403,19 @@ __global__ void gain_and_sum(float *frames, int nfr, size_t npix, const float * 
 	}
 	sum[i] = s;
 }
+// atomicAdd on doubles needs sm_60; RELION's default build (no CUDA_ARCH given) targets sm_50.
+__device__ static inline void atomicAddDouble(double *address, double val)
+{
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 600
+	atomicAdd(address, val);
+#else
+	unsigned long long *a = (unsigned long long *)address, old = *a, assumed;
+	do {
+		assumed = old;
+		old = atomicCAS(a, assumed, __double_as_longlong(val + __longlong_as_double(assumed)));
+	} while (assumed != old);
+#endif
+}
 __global__ void reduce_mean(const float *a, size_t n, double *out)
 {
 	__shared__ double sh[256];
@@ -410,7 +423,7 @@ __global__ void reduce_mean(const float *a, size_t n, double *out)
 	for (size_t i = blockIdx.x * (size_t)blockDim.x + threadIdx.x; i < n; i += (size_t)gridDim.x * blockDim.x) acc += a[i];
 	sh[threadIdx.x] = acc; __syncthreads();
 	for (int s = 128; s > 0; s >>= 1) { if (threadIdx.x < s) sh[threadIdx.x] += sh[threadIdx.x + s]; __syncthreads(); }
-	if (threadIdx.x == 0) atomicAdd(out, sh[0]);
+	if (threadIdx.x == 0) atomicAddDouble(out, sh[0]);
 }
 __global__ void reduce_var(const float *a, size_t n, double mean, double *out)
 {
@@ -419,7 +432,7 @@ __global__ void reduce_var(const float *a, size_t n, double mean, double *out)
 	for (size_t i = blockIdx.x * (size_t)blockDim.x + threadIdx.x; i < n; i += (size_t)gridDim.x * blockDim.x) { double d = a[i] - mean; acc += d * d; }
 	sh[threadIdx.x] = acc; __syncthreads();
 	for (int s = 128; s > 0; s >>= 1) { if (threadIdx.x < s) sh[threadIdx.x] += sh[threadIdx.x + s]; __syncthreads(); }
-	if (threadIdx.x == 0) atomicAdd(out, sh[0]);
+	if (threadIdx.x == 0) atomicAddDouble(out, sh[0]);
 }
 // bad = gain==0 (defect) ; hot = sum > threshold && !defect (recorded in list)
 __global__ void mark_bad(const float *sum, const float *gain, size_t npix, double thr, unsigned char *bad, int *list, int *nlist, int maxlist)

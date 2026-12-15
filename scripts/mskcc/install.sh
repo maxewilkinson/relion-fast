@@ -82,6 +82,12 @@ fi
 # explicitly: cmake would otherwise take the system's older /usr/bin/cc.
 mkdir -p torch-home build
 cd build
+# A cache from an earlier attempt with other compilers (e.g. the old install.sh, which took /usr/bin/cc) makes
+# cmake delete it and configure again without the -D options below (CUDA_ARCH, PYTHON_EXE_PATH...): start afresh.
+if [ -f CMakeCache.txt ] && ! grep -qx "CMAKE_CXX_COMPILER:[A-Z]*=$(command -v g++)" CMakeCache.txt; then
+	echo "=== Removing the cmake cache of an earlier attempt with other compilers"
+	rm -rf CMakeCache.txt CMakeFiles
+fi
 echo "=== 4/5 Configuring the build (cmake) ..."
 cmake .. -DCMAKE_C_COMPILER="$(command -v gcc)" -DCMAKE_CXX_COMPILER="$(command -v g++)" \
 	-DCMAKE_BUILD_TYPE=Release -DCUDA=ON -DCUDA_ARCH=80 -DGUI=ON \

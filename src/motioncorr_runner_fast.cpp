@@ -410,9 +410,23 @@ bool MotioncorrRunner::fastSupported(std::string &why)
 	// from this binary (seen on a cluster node whose GPU was briefly unavailable at the start of a job)
 	std::string cuda_error;
 	if (fastMCDeviceCount(&cuda_error) < 1)
-		REPORT_ERROR("relion_run_motioncorr_fast: no usable GPU was found" +
-				(cuda_error.empty() ? std::string() : " (" + cuda_error + ")") +
-				". Run on a node with a GPU, use relion_run_motioncorr, or set RELION_FAST_MOTIONCORR=0 to use the CPU code.");
+	{
+		std::string msg = "relion_run_motioncorr_fast: no usable GPU was found" +
+				(cuda_error.empty() ? std::string() : " (" + cuda_error + ")");
+		const char *slurm_gpus = getenv("SLURM_JOB_GPUS"), *slurm_node = getenv("SLURMD_NODENAME");
+		if (slurm_gpus != NULL && slurm_gpus[0] != '\0')
+		{
+			// SLURM gave this job a GPU that does not work: a faulty node, which then takes the next jobs too, as each
+			// fails within seconds
+			std::string node = (slurm_node != NULL) ? slurm_node : "this node";
+			msg += " on " + node + ", although SLURM allocated GPU " + slurm_gpus + " to this job. The GPU of this node is "
+				"probably faulty: tell your cluster's support, and submit again with sbatch --exclude=" + node +
+				" as the queue submit command.";
+		}
+		else
+			msg += ". Run on a node with a GPU, use relion_run_motioncorr, or set RELION_FAST_MOTIONCORR=0 to use the CPU code.";
+		REPORT_ERROR(msg);
+	}
 	return true;
 #endif
 }
