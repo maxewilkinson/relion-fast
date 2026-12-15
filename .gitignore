@@ -12,3 +12,12 @@ Debug
 
 # Python caches (numba cache of scripts/relion_topaz_fast_nms.py)
 __pycache__/
+
+# Installed by scripts/mskcc/install.sh into the RELION directory
+/conda-env/
+/torch-home/
+/topaz/
+/ctffind/
+/.conda-pkgs/
+/.pip-cache/
+/install.log

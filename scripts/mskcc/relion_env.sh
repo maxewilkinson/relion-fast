@@ -1,6 +1,6 @@
 # RELION on the MSKCC SLURM cluster: binaries and GUI defaults. Add to ~/.bashrc:
-#     source /usersoftware/wilkinm/RELION/claudeopti2/scripts/mskcc/relion_env.sh
-# or copy this file, change what you like, and source your copy (see README_MSKCC.md).
+#     source <RELION directory>/scripts/mskcc/relion_env.sh
+# To change a setting, export it again after that line in ~/.bashrc (see README_MSKCC.md).
 #
 # Every job type gets resources that suit it, so that a job can usually be submitted without changing the Running
 # tab. Values chosen from benchmarks of the fast binaries (December 2026, see README_fast.md in the RELION source).
@@ -18,21 +18,16 @@
 # Settings that were saved with "Job actions > Save job settings" in a project take precedence.
 
 # ---- Software -----------------------------------------------------------------------------------------------
-# RELION_MSKCC_HOME: the RELION source directory with the build in build/. Default: the installation this file is in
-# (two directories up), or else (e.g. for a copy of this file in your home directory) the shared installation.
-if [ -z "$RELION_MSKCC_HOME" ]; then
-	RELION_MSKCC_HOME=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." 2> /dev/null && pwd)
-	[ -x "$RELION_MSKCC_HOME/build/bin/relion" ] || RELION_MSKCC_HOME=/usersoftware/wilkinm/RELION/claudeopti2
-fi
+# Everything is in the RELION directory this file belongs to (scripts/mskcc/install.sh puts it there):
+#   build/bin   RELION            ctffind/bin/ctffind   CTFFIND 4.1.14         topaz/   Topaz v0.3.21 from GitHub
+# The python environment and the model weights (Blush, ModelAngelo, ...) are those given to cmake when RELION was built.
+RELION_MSKCC_HOME=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 export RELION_MSKCC_HOME
 export PATH=$RELION_MSKCC_HOME/build/bin:$PATH
 module load gcc cuda openmpi > /dev/null 2>&1   # (the binaries also run without these, e.g. on CPU-only nodes)
-export RELION_CTFFIND_EXECUTABLE=/usersoftware/wilkinm/RELION/CTFFIND/bin/ctffind
-export TORCH_HOME=/usersoftware/wilkinm/RELION/TORCH
+export RELION_CTFFIND_EXECUTABLE=$RELION_MSKCC_HOME/ctffind/bin/ctffind
 
-# Topaz (picking and training): Topaz v0.3.21 as released on GitHub, with RELION's python environment
-export RELION_TOPAZ_SRC=/usersoftware/wilkinm/RELION/topaz-v0.3.21
-export RELION_TOPAZ_PYTHON=/usersoftware/wilkinm/RELION/envs/relion-5.0/bin/python
+# Topaz (picking and training): Topaz as released on GitHub, run with RELION's python environment
 export RELION_OPTION_fn_topaz_exe=$RELION_MSKCC_HOME/scripts/relion_python_topaz_github
 
 # Fast binaries (relion_refine_fast, relion_run_motioncorr_fast) and GPUs where RELION can use them
