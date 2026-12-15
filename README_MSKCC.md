@@ -98,9 +98,11 @@ module load gcc cuda openmpi
 mkdir build && cd build
 cmake .. -DCMAKE_BUILD_TYPE=Release -DCUDA=ON -DCUDA_ARCH=80 -DGUI=ON \
     -DPYTHON_EXE_PATH=/usersoftware/wilkinm/RELION/envs/relion-5.0/bin/python \
-    -DTORCH_HOME_PATH=/usersoftware/wilkinm/RELION/TORCH
+    -DTORCH_HOME_PATH=/usersoftware/wilkinm/RELION/TORCH -DFETCH_WEIGHTS=OFF
 make -j 8
 ```
+
+(`-DFETCH_WEIGHTS=OFF`: the model weights for ModelAngelo, Blush etc. are already in the shared TORCH directory.)
 
 `build/bin` then contains all programs, and `build/lib/cuda` the CUDA runtime libraries (about 830 MB) that make
 them run on nodes without CUDA (`-DBUNDLE_CUDA_RUNTIME=OFF` to leave them out). CUDA_ARCH=80 code runs on all our
