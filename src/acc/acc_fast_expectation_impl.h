@@ -45,17 +45,36 @@ namespace FastRefine
 
 static inline size_t roundUp(size_t a, size_t m) { return ((a + m - 1) / m) * m; }
 
-// Grow-only device buffer
+// Grow-only device buffer. All of them are members of the Engine (one per process) and are listed in devBufs(), so
+// that all device memory of the engine can be freed at the end of every expectation step.
+struct DevBuf;
+static std::vector<DevBuf*> &devBufs() { static std::vector<DevBuf*> v; return v; }
+static size_t devBufBytes();
+static void reportAllocationFailure(size_t n)
+{
+	size_t fr = 0, tot = 0;
+	cudaGetLastError();
+	cudaMemGetInfo(&fr, &tot);
+	std::cerr << " relion_refine_fast: cannot allocate " << n / 1e9 << " GB on the GPU (buffers of the fast engine "
+	          << devBufBytes() / 1e9 << " GB, free " << fr / 1e9 << " of " << tot / 1e9 << " GB)" << std::endl;
+}
 struct DevBuf
 {
 	void *p = NULL;
 	size_t bytes = 0;
+	DevBuf() { devBufs().push_back(this); }
+	~DevBuf() { std::vector<DevBuf*> &v = devBufs(); v.erase(std::remove(v.begin(), v.end(), this), v.end()); }
+	DevBuf(const DevBuf &) = delete;
+	DevBuf &operator=(const DevBuf &) = delete;
+	void swapWith(DevBuf &o) { std::swap(p, o.p); std::swap(bytes, o.bytes); }
 	void ensure(size_t n)
 	{
 		if (n <= bytes) return;
 		if (p) FAST_CUDA_CHECK(cudaFree(p));
+		p = NULL; bytes = 0;
 		size_t nb = roundUp(n + n/8, 1<<20);
-		FAST_CUDA_CHECK(cudaMalloc(&p, nb));
+		cudaError_t e = cudaMalloc(&p, nb);
+		if (e != cudaSuccess) { p = NULL; reportAllocationFailure(nb); FAST_CUDA_CHECK(e); }
 		bytes = nb;
 	}
 	template<typename T> T* as() { return (T*)p; }
@@ -67,6 +86,7 @@ struct DevBuf
 		ensure(n);
 	}
 };
+static size_t devBufBytes() { size_t s = 0; for (DevBuf *b : devBufs()) s += b->bytes; return s; }
 
 // Grow-only pinned host buffer
 struct PinBuf
@@ -159,6 +179,7 @@ public:
 	double t_q_gft = 0., t_q_pack = 0., t_q_gft_inner = 0.;
 	long bp_stat_entries = 0, bp_stat_nonzero = 0, bp_stat_particles = 0;
 	long n_particles = 0;
+	long n_rerouted = 0;   // particles sent to the dense route because their subset route would need too much memory
 
 	Engine(int dev) : device_id(dev)
 	{
@@ -184,6 +205,25 @@ public:
 		freeTextures();
 		if (cublas) cublasDestroy(cublas);
 		if (stream) cudaStreamDestroy(stream);
+	}
+
+	// Free all device memory of the engine (end of every expectation step): the reconstruction gets it, and the
+	// next iteration, whose sizes differ, plans with the memory that is really free (the custom allocator and the
+	// dense budget are sized from the free memory at the start of every iteration; on GPUs shared by two MPI
+	// processes, buffers kept from earlier iterations made both too small or too large, and 46 GB GPUs ran out)
+	void releaseDeviceMemory()
+	{
+		cudaSetDevice(device_id);
+		cudaDeviceSynchronize();
+		const size_t held = devBufBytes();
+		for (DevBuf *b : devBufs()) b->release();
+		freeTextures();
+		if (prep_plan != 0) { cufftDestroy(prep_plan); prep_plan = 0; prep_plan_N = prep_plan_batch = 0; }
+		dd_n = 0; dd_cap = 0;
+		setup_counter = -1; dense_counter = -1;
+		mc_banks_ok = false; vmask_ok = false;
+		if (dense_verb > 0 && fastVerbose())
+			std::cout << " Fast refine: released " << held / 1e9 << " GB of GPU buffers" << std::endl;
 	}
 
 	// ---- complex (float2) 3D textures of the references, rebuilt every iteration
@@ -498,7 +538,7 @@ public:
 	enum { DENSE_FULL = 0, DENSE_STREAM_RESIDENT = 1, DENSE_STREAM_PERBATCH = 2 };
 	int dense_mode = DENSE_FULL;
 	long dense_chunk = 0;         // orientation chunk size for streaming projections
-	size_t dense_budget_bytes = 0;
+	size_t engine_reserve_bytes = 0;   // the engine's share of the GPU memory (0: unknown, use dense_budget_gb)
 	MlDeviceBundle *dense_bundle = NULL;
 	int fsize = 0, fxdim = 0, fydim = 0, npf = 0, ldkf = 0, ldp2f = 0, ntr = 0, ntf = 0, nor = 0, nof = 0;
 	long nr_dir_c = 0, nr_psi_c = 0;
@@ -603,6 +643,8 @@ public:
 		if (e != NULL) { dense_auto_fraction = atof(e); dense_threshold_auto = dense_auto_fraction > 0.; }
 		e = getenv("RELION_FAST_SUBSET");
 		if (e != NULL) subset_enabled = (atoi(e) != 0);
+		e = getenv("RELION_FAST_SUBSET_MAX_MB");
+		if (e != NULL) subset_max_bytes = (size_t)(atof(e) * 1024. * 1024.);
 	}
 
 	static bool denseSupported(MlOptimiser *baseMLO)
@@ -691,7 +733,20 @@ public:
 		size_t perOrient = (size_t)(ldkf + ldp2f) * sizeof(float);
 		size_t bankBytes = (size_t)nof * perOrient;
 		size_t workBytes = (size_t)3 << 30;
-		size_t budget = dense_budget_bytes > 0 ? dense_budget_bytes : (size_t)(dense_budget_gb * 1024. * 1024. * 1024.);
+		size_t budget = (size_t)(dense_budget_gb * 1024. * 1024. * 1024.);
+		if (engine_reserve_bytes > 0)
+		{
+			// What is left of the engine's share of the GPU memory (MlOptimiser::fastGpuReserveBytes) after the buffers
+			// it holds now (coarse search, image preparation; all buffers are freed at the end of every iteration),
+			// the subset route (two buffers of up to subset_max_bytes) and a margin
+			const size_t other = devBufBytes() + 2 * subset_max_bytes + ((size_t)512 << 20);
+			const size_t min_budget = (size_t)4 << 30;
+			const size_t left = engine_reserve_bytes > other + min_budget ? engine_reserve_bytes - other : min_budget;
+			budget = (getenv("RELION_FAST_DENSE_GB") != NULL) ? std::min(budget, left) : left;
+		}
+		// deferred slice-bank stash (streaming per batch, see deferDenseParticles): up to 6 GB, at most a quarter of the budget
+		const char *e_defer = getenv("RELION_FAST_DENSE_DEFER_GB");
+		dd_budget_bytes = (e_defer != NULL) ? (size_t)(atof(e_defer) * 1024. * 1024. * 1024.) : std::min((size_t)6 << 30, budget / 4);
 		if (2 * bankBytes + workBytes <= budget)
 		{
 			dense_mode = DENSE_FULL;
@@ -708,8 +763,13 @@ public:
 				dense_mode = DENSE_STREAM_PERBATCH;
 		}
 		if ((verb > 0 || dense_verb > 0) && fastVerbose())
+		{
+			size_t fr = 0, tot = 0;
+			cudaMemGetInfo(&fr, &tot);
 			std::cout << " Fast refine: dense route mode " << dense_mode << " (fine orientations= " << nof << ", pixels= " << npf
-			          << ", bank= " << bankBytes/1e9 << " GB, budget= " << budget/1e9 << " GB)" << std::endl;
+			          << ", bank= " << bankBytes/1e9 << " GB, budget= " << budget/1e9 << " GB, stash= " << dd_budget_bytes/1e9
+			          << " GB; engine buffers " << devBufBytes()/1e9 << " GB, GPU free " << fr/1e9 << " GB)" << std::endl;
+		}
 		RFLOAT my_pixel_size = baseMLO->mydata.getOpticsPixelSize(optics_group);
 		int full_size = baseMLO->image_full_size[optics_group];
 		f_tx.resize(ntf); f_ty.resize(ntf); f_trans_x.resize(ntf); f_trans_y.resize(ntf);
@@ -918,6 +978,7 @@ public:
 	//      at the end of the iteration (or when the stash is full), instead of once per batch.
 	DevBuf dd_W, dd_Ws, dd_Z, dd_Q;
 	int dd_n = 0, dd_cap = 0;
+	size_t dd_budget_bytes = (size_t)6 << 30;   // set in setupDense
 	long dd_ldo = 0, dd_ntf = 0, dd_ldkf = 0, dd_ldp2f = 0;
 	bool deferDense()
 	{
@@ -955,9 +1016,7 @@ public:
 		if (dd_cap == 0 || dd_ldo != nof || dd_ntf != ntf || dd_ldkf != ldkf || dd_ldp2f != ldp2f)
 		{
 			flushDeferredDense(nr_classes);
-			const char *env = getenv("RELION_FAST_DENSE_DEFER_GB");
-			double gb = (env != NULL) ? atof(env) : 6.;
-			dd_cap = std::max(1, (int)(gb * 1024. * 1024. * 1024. / (double)ddBytesPerParticle()));
+			dd_cap = std::max(1, (int)((double)dd_budget_bytes / (double)ddBytesPerParticle()));
 			dd_cap = std::max(dd_cap, nb);
 			dd_W.fit((size_t)dd_cap * nof * ntf * sizeof(float));
 			dd_Ws.fit((size_t)dd_cap * nof * sizeof(float));
@@ -1105,9 +1164,9 @@ public:
 			d_thr.ensure(nb * sizeof(double));
 			FAST_CUDA_CHECK(cudaMemcpyAsync(d_thr.p, h_thrv.data(), nb * sizeof(double), cudaMemcpyHostToDevice, stream));
 			// reuse the coarse score buffer pointer for radix select on the fine weights
-			std::swap(d_D, df_D);
+			d_D.swapWith(df_D);
 			radixSelect(nb, ldo, nof, ntf, false, 0);
-			std::swap(d_D, df_D);
+			d_D.swapWith(df_D);
 			std::vector<unsigned int> h_thrbits(nb);
 			FAST_CUDA_CHECK(cudaMemcpyAsync(h_thrbits.data(), d_prefix.p, nb*sizeof(unsigned int), cudaMemcpyDeviceToHost, stream));
 
@@ -1343,6 +1402,9 @@ public:
 	//            Subset route: per-particle lists of fine orientations (peaked posteriors)
 	// =========================================================================================
 	bool subset_enabled = true;
+	// Projections of a particle's significant fine orientations in the subset route are at most this size (bytes):
+	// sub-batches stay below it, and particles that alone would need more go to the dense route
+	size_t subset_max_bytes = (size_t)768 << 20;
 	long dense_all_max_orient = 150000;
 	// VDAM (--grad): pseudo half-sets (particles part_id%2 into class volumes iclass + half*K) and residual backprojection
 	int dense_halves = 1, dense_half_split = -1, nr_classes_c = 1;
@@ -1372,6 +1434,23 @@ public:
 	}
 
 	// GPU subset pass for packed particles with ids [id0, id0+ns)
+	// Significant coarse orientations of every particle of the batch (from the coarse significance mask)
+	DevBuf ds_ident, ds_occ;
+	void countSignificantOrientations(int B, std::vector<int> &occ)
+	{
+		std::vector<int> ident(B);
+		for (int i = 0; i < B; i++) ident[i] = i;
+		ds_ident.ensure((size_t)B * sizeof(int));
+		ds_occ.ensure((size_t)B * sizeof(int));
+		FAST_CUDA_CHECK(cudaMemcpyAsync(ds_ident.p, ident.data(), (size_t)B * sizeof(int), cudaMemcpyHostToDevice, stream));
+		FastKernels::subset_count<<<B, FAST_BLOCK, 0, stream>>>(d_mask.as<unsigned char>(), hidden_size, ds_ident.as<int>(),
+				d_ihid.as<int>(), no, nt, ds_occ.as<int>());
+		FAST_CUDA_CHECK(cudaGetLastError());
+		occ.resize(B);
+		FAST_CUDA_CHECK(cudaMemcpyAsync(occ.data(), ds_occ.p, (size_t)B * sizeof(int), cudaMemcpyDeviceToHost, stream));
+		FAST_CUDA_CHECK(cudaStreamSynchronize(stream));
+	}
+
 	void subsetPass(MlOptimiser *baseMLO, int id0, int ns, std::vector<DenseResult> &res, LocalFine *lf = NULL)
 	{
 		auto t0 = std::chrono::steady_clock::now();
@@ -1501,7 +1580,7 @@ public:
 		AccBackprojector &BP = dense_bundle->backprojectors[0];
 
 		// ---- sub-batches bounded by memory
-		size_t maxPbytes = (size_t)768 << 20;
+		size_t maxPbytes = subset_max_bytes;
 		int b0 = 0;
 		while (b0 < ns)
 		{
@@ -2969,8 +3048,7 @@ void fastExpectationSomeParticles(MlOptimiser *baseMLO, long int my_first_part_i
 	Engine *E = (Engine*) baseMLO->fastEngine;
 	E->verb = 0;
 	E->dense_verb = baseMLO->fast_verb;
-	if (baseMLO->fast_gpu_reserve_bytes > ((size_t)4 << 30))
-		E->dense_budget_bytes = baseMLO->fast_gpu_reserve_bytes - ((size_t)3 << 30);
+	E->engine_reserve_bytes = baseMLO->fast_gpu_reserve_bytes;
 
 	int B = my_last_part_id - my_first_part_id + 1;
 	std::vector<FastParticle> parts(B);
@@ -3093,10 +3171,25 @@ void fastExpectationSomeParticles(MlOptimiser *baseMLO, long int my_first_part_i
 		// the dense route cheaper than RELION's per-particle fine pass for every particle
 		if (!use_subset && E->dense_enabled && E->nof <= E->dense_all_max_orient)
 			thr = 0;
+		// Particles whose subset route would need more than subset_max_bytes for the projections of their significant
+		// fine orientations (very broad posteriors just below the threshold) also go to the dense route
+		std::vector<int> occ;
+		if (use_subset && E->dense_enabled)
+			E->countSignificantOrientations(B, occ);
+		const size_t bytes_per_oc = (size_t)E->nor * E->ldkf * sizeof(float);
+		long nr_rerouted = 0;
+		auto toDense = [&](int i) {
+			return E->dense_enabled && ((long)E->h_count.as<unsigned int>()[i] >= thr ||
+					(!occ.empty() && (size_t)occ[i] * bytes_per_oc > E->subset_max_bytes));
+		};
 		std::vector<int> order;   // packed id -> batch index (dense particles first)
 		for (int i = 0; i < B; i++)
-			if (E->dense_enabled && (long)E->h_count.as<unsigned int>()[i] >= thr)
+			if (toDense(i))
+			{
 				order.push_back(i);
+				if ((long)E->h_count.as<unsigned int>()[i] < thr) nr_rerouted++;
+			}
+		E->n_rerouted += nr_rerouted;
 		int nd = order.size();
 		E->dense_half_split = -1;
 		if (E->dense_halves > 1 && nd > 0)
@@ -3108,7 +3201,7 @@ void fastExpectationSomeParticles(MlOptimiser *baseMLO, long int my_first_part_i
 		}
 		if (use_subset)
 			for (int i = 0; i < B; i++)
-				if (!(E->dense_enabled && (long)E->h_count.as<unsigned int>()[i] >= thr))
+				if (!toDense(i))
 					order.push_back(i);
 		int np = order.size();
 		if (np > 0)
@@ -3286,7 +3379,7 @@ void fastCudaPrintStats(MlOptimiser *baseMLO)
 	          << E->n_bprep << " particles)" << std::endl;
 	std::cout << " Fast refine timings (rank-local, cumulative): prep= " << E->t_prep << " s, prep2= " << E->t_prep2
 	          << " s, epilogue= " << E->t_epi << " s, localcoarse= " << E->t_localcoarse << " s, coarse(GPU)= " << E->t_coarse
-	          << " s, dense= " << E->t_dense << " s (" << E->n_dense << " particles), subset= " << E->t_subset << " s (" << E->n_subset
+	          << " s, dense= " << E->t_dense << " s (" << E->n_dense << " particles, " << E->n_rerouted << " for memory), subset= " << E->t_subset << " s (" << E->n_subset
 	          << " particles), standard fine+store= " << E->t_finish
 	          << " s, banks= " << E->t_bank << " s, particles= " << E->n_particles << std::endl;
 }
@@ -3298,6 +3391,9 @@ void fastCudaFinaliseExpectation(MlOptimiser *baseMLO)
 	E->finaliseDense(baseMLO);
 	if ((baseMLO->fast_verb > 0 || baseMLO->verb > 0) && fastVerbose())
 		fastCudaPrintStats(baseMLO);
+	const char *env = getenv("RELION_FAST_KEEP_GPU_BUFFERS");
+	if (env == NULL || atoi(env) == 0)
+		E->releaseDeviceMemory();
 }
 
 int fastCudaDevice(MlOptimiser *baseMLO)
