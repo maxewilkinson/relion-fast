@@ -19,26 +19,66 @@ What is different from standard RELION 5 (details, benchmarks and validation in 
 The standard programs (`relion_refine`, `relion_run_motioncorr`, ...) are still there and unchanged apart from bug
 fixes; the GUI uses the fast ones only when the corresponding option is Yes.
 
-## Quick start
+## Installation
 
-1. You need read access to `/usersoftware/wilkinm` (group `grp_hpc_wilkinm`), or your own copy (see
-   [Building your own copy](#building-your-own-copy)).
-2. Add one line to your `~/.bashrc` (and remove other RELION set-ups from it, e.g. `module load relion`, other
-   `relion_env.sh` files or RELION directories on your `PATH`):
+### If you can read `/usersoftware/wilkinm`
 
-   ```bash
-   source /usersoftware/wilkinm/RELION/claudeopti2/scripts/mskcc/relion_env.sh
-   ```
+Use the shared installation: add one line to your `~/.bashrc`, and remove other RELION set-ups from it (e.g.
+`module load relion`, other `relion_env.sh` files or RELION directories on your `PATH`):
 
-3. Log in again (or `source ~/.bashrc`), go to your project directory, and start `relion`. This works on any node,
-   also on CPU-only interactive nodes. Check: `which relion` shows `.../claudeopti2/build/bin/relion`.
+```bash
+source /usersoftware/wilkinm/RELION/claudeopti2/scripts/mskcc/relion_env.sh
+```
+
+### Everyone else: your own installation
+
+One script installs everything into one directory: RELION, its python environment (Blush, ModelAngelo, DynaMight,
+...) and model weights, Topaz and CTFFIND. It needs internet access, about 1 hour and 25 GB of disk space. Use a
+lab or project directory, not your home directory (its quota is small).
+
+```bash
+cd /path/to/your/software                       # any directory with 25 GB free
+git clone -b fast-refine https://github.com/maxewilkinson/relion-fast.git
+cd relion-fast
+sbatch scripts/mskcc/install.sh                 # progress in install.log
+```
+
+When `install.log` ends with `=== Done`, add the line it prints to your `~/.bashrc` (and remove other RELION
+set-ups from it):
+
+```bash
+source /path/to/your/software/relion-fast/scripts/mskcc/relion_env.sh
+```
+
+To update later: `git pull` in that directory and `sbatch scripts/mskcc/install.sh` again (it only rebuilds RELION).
+If the script stops with an error, fix the cause (see `install.log`) and run it again; it continues where it stopped.
+`bash scripts/mskcc/install.sh` runs it without SLURM, e.g. in an interactive session with a few cores.
+
+What the script puts into the directory:
+
+| | |
+|---|---|
+| `conda-env/` | RELION's python environment, created from `environment.yml` with conda (module `miniforge3`) |
+| `torch-home/` | model weights of Blush, ModelAngelo, the class ranker etc. (downloaded while configuring the build) |
+| `topaz/` | Topaz v0.3.21 from GitHub (`git clone --branch v0.3.21 https://github.com/tbepler/topaz.git`) |
+| `ctffind/` | CTFFIND 4.1.14, the Linux binary from the [Grigorieff lab](https://grigoriefflab.umassmed.edu/ctf_estimation_ctffind_ctftilt) |
+| `build/` | RELION, compiled with `module load gcc cuda openmpi` and `cmake .. -DCMAKE_BUILD_TYPE=Release -DCUDA=ON -DCUDA_ARCH=80 -DGUI=ON -DPYTHON_EXE_PATH=<conda-env>/bin/python -DTORCH_HOME_PATH=<torch-home>` |
+
+`build/lib/cuda` contains the CUDA runtime libraries (about 830 MB), so that RELION also runs on nodes without CUDA
+(`-DBUNDLE_CUDA_RUNTIME=OFF` leaves them out). CUDA_ARCH=80 code runs on all our GPUs (A40, A100, L40S, H100, H200).
+
+## Getting started
+
+Log in again (or `source ~/.bashrc`), go to your project directory, and start `relion`. This works on any node,
+also on CPU-only interactive nodes. Check: `which relion` shows `.../build/bin/relion` of the installation.
 
 Jobs are submitted to SLURM by default with the resources of the Running tab, which are preset per job type
 (e.g. 3D refinement: 3 MPI processes x 5 threads, 1 GPU, 128 GB, 1 day). Change them on the Running tab when you
 need to; settings saved with *Job actions > Save job settings* in a project still take precedence.
 
-To change defaults for yourself, copy `scripts/mskcc/relion_env.sh`, edit the copy and source it instead (it finds
-the shared installation by itself). The comments in the file explain all settings.
+To change a default for yourself, set it again in your `~/.bashrc` after the `source` line, e.g.
+`export RELION_QSUB_EXTRA2_DEFAULT_REFINE3D=2-00:00:00`. The comments in `scripts/mskcc/relion_env.sh` explain all
+settings.
 
 ## Using it
 
@@ -58,9 +98,9 @@ the shared installation by itself). The comments in the file explain all setting
 * **Fast motion correction**: Motion tab, *Use fast GPU motion correction?* (Yes by default; needs *Use RELION's own
   implementation* = Yes). Movies can be read directly from the microscope storage.
 * **Topaz**: the default *Topaz executable* is `scripts/relion_python_topaz_github`, which runs Topaz v0.3.21 from
-  GitHub (`/usersoftware/wilkinm/RELION/topaz-v0.3.21`, unmodified) with RELION's python environment. The first
-  line of its log output says which Topaz it used. To use another Topaz, change the *Topaz executable* field (or
-  `RELION_OPTION_fn_topaz_exe` in your copy of the environment file).
+  GitHub (the unmodified checkout in `topaz/` of the installation) with RELION's python environment. The first line
+  of its log output says which Topaz it used. To use another Topaz, change the *Topaz executable* field (or set
+  `RELION_OPTION_fn_topaz_exe` in your `~/.bashrc`).
 * **Command line**: all programs are on your `PATH`; `relion_refine_fast_mpi` etc. take the same arguments as the
   standard programs. Arrays: `sbatch --array=0-3 ... <program> ... --slurm_array`.
 
@@ -87,41 +127,10 @@ For datasets much larger than about 10,000 micrographs, raise the number of arra
 | Topaz problem | `RELION_TOPAZ_FAST_NMS=0` runs Topaz without the compiled step; `RELION_TOPAZ_BATCH=1` runs it once per micrograph as in standard RELION. |
 | Extraction problem | `RELION_EXTRACT_LOCAL_STAGING=0` writes the particle stacks directly, as in standard RELION. |
 
-## Building your own copy
-
-On a node of the cluster (any node; GPUs are not needed to compile):
-
-```bash
-git clone -b fast-refine <repository URL> relion-fast
-cd relion-fast
-module load gcc cuda openmpi
-mkdir build && cd build
-cmake .. -DCMAKE_BUILD_TYPE=Release -DCUDA=ON -DCUDA_ARCH=80 -DGUI=ON \
-    -DPYTHON_EXE_PATH=/usersoftware/wilkinm/RELION/envs/relion-5.0/bin/python \
-    -DTORCH_HOME_PATH=/usersoftware/wilkinm/RELION/TORCH -DFETCH_WEIGHTS=OFF
-make -j 8
-```
-
-(`-DFETCH_WEIGHTS=OFF`: the model weights for ModelAngelo, Blush etc. are already in the shared TORCH directory.)
-
-`build/bin` then contains all programs, and `build/lib/cuda` the CUDA runtime libraries (about 830 MB) that make
-them run on nodes without CUDA (`-DBUNDLE_CUDA_RUNTIME=OFF` to leave them out). CUDA_ARCH=80 code runs on all our
-GPUs (A40, A100, L40S, H100, H200). Then source `scripts/mskcc/relion_env.sh` of your copy.
-
-Topaz from GitHub, for the Topaz wrapper (set `RELION_TOPAZ_SRC` if you put it elsewhere):
-
-```bash
-git clone --branch v0.3.21 --depth 1 https://github.com/tbepler/topaz.git topaz-v0.3.21
-```
-
-The python environment (`RELION_TOPAZ_PYTHON`) needs Topaz's requirements (`requirements.txt` of the checkout: torch,
-torchvision, numpy, scipy, pandas, scikit-learn, h5py, pillow, tqdm, psutil, future) and optionally numba (for the
-compiled non-maximum suppression); RELION's conda environment (`/usersoftware/wilkinm/RELION/envs/relion-5.0`) has
-all of them. Topaz itself does not need to be installed there: the wrapper uses the checkout.
-
 ## Files
 
 * `README_fast.md`: how the fast programs work, benchmarks, validation, environment variables.
+* `scripts/mskcc/install.sh`: installation (see above).
 * `scripts/mskcc/relion_env.sh`: environment and GUI defaults for this cluster.
 * `scripts/relion_slurm.sh`: the SLURM submission template used for all job types.
 * `scripts/relion_python_topaz_github`, `scripts/relion_topaz_fast_nms.py`: Topaz wrapper.
