@@ -978,7 +978,8 @@ __global__ void subset_fill(
 }
 
 // Projections for entries [e0, e0+n): P[e*ldk + p], and A[e] = sum_p a_b[p] |P_p|^2
-__global__ void subset_project(
+template <bool TAB>
+__global__ void subset_project_t(
 		FastProj projector,
 		const XFLOAT * __restrict__ eulers_f,      // fine orientations (global list)
 		const int * __restrict__ e_part,           // [e] -> local particle index (into a)
@@ -987,14 +988,16 @@ __global__ void subset_project(
 		const float * __restrict__ a, int ldp2,    // [b*ldp2 + p]
 		int npix, int ldk, long e0, long n,
 		float * __restrict__ P, float * __restrict__ A,
-		const int * __restrict__ e_class = NULL, int want_class = -1)   // several classes: only the entries of want_class
+		const int * __restrict__ e_class = NULL, int want_class = -1,   // several classes: only the entries of want_class,
+		const FastProj * __restrict__ projs = NULL)                     // or (projs) each entry with its class's projector
 {
 	__shared__ XFLOAT eu[9];
 	__shared__ float s[FAST_BLOCK];
 	int pend = max(npix, ldk - 2*npix);
 	for (long e = e0 + blockIdx.x; e < e0 + n; e += gridDim.x)
 	{
-		if (e_class != NULL && e_class[e] != want_class) continue;   // uniform within the block
+		if (!TAB && e_class != NULL && e_class[e] != want_class) continue;   // uniform within the block
+		const FastProj pj = TAB ? projs[e_class[e]] : projector;
 		__syncthreads();
 		if (threadIdx.x < 9) eu[threadIdx.x] = eulers_f[(size_t)e_orient[e] * 9 + threadIdx.x];
 		__syncthreads();
@@ -1006,7 +1009,7 @@ __global__ void subset_project(
 			if (p < npix)
 			{
 				XFLOAT re, im;
-				fastProject(projector, px[p], py[p], eu, re, im);
+				fastProject(pj, px[p], py[p], eu, re, im);
 				Pe[p] = re;
 				Pe[npix + p] = im;
 				acc += ab[p] * (re*re + im*im);
@@ -1024,6 +1027,8 @@ __global__ void subset_project(
 		if (threadIdx.x == 0) A[e] = s[0];
 	}
 }
+#define subset_project subset_project_t<false>
+#define subset_project_tab subset_project_t<true>
 
 // Segmented helpers: particle b (blockIdx.y) owns D[seg[b] .. seg[b] + ne[b]*nt), element (el, t) at el + t*ne[b]
 __global__ void subset_diff2_min(
@@ -1242,6 +1247,48 @@ __global__ void subset_tsum(
 }
 
 // AAraw[b*ldp2 + p] = sum_e Wsum[e] |P_e,p|^2 ; Wtot[b] = sum_e Wsum[e] (thread p==0)
+// Several classes: scale-correction sums of particle b over the pixels where its entry's class has data_vs_prior > 3
+// (vmask[class][p]), as in storeWeightedSums:
+//   AA(b) = sum_e Wsum[e] sum_p m Cw[b][p]^2 |P_e[p]|^2 ;  XA(b) = sum_e sum_p m Re(P_e[p] conj Yp_e[p])
+// with Yp_e = sum_t W[e][t] U_t (U: shifted image times Cw, build_U), i.e. the same sums as pixel_stats per class.
+__global__ void subset_masked_sums(
+		const float * __restrict__ P, const float * __restrict__ Yp, int ldk, const float * __restrict__ Wsum,
+		const int * __restrict__ e_class, const unsigned char * __restrict__ vmask, const float * __restrict__ Cw,
+		const int * __restrict__ ne, const long * __restrict__ ebase, long e0, int npix,
+		double * __restrict__ AA, double * __restrict__ XA)
+{
+	const int b = blockIdx.x;
+	const float *cw = Cw + (size_t)b * npix;
+	double aa = 0., xa = 0.;
+	for (int el = 0; el < ne[b]; el++)
+	{
+		const long e = ebase[b] + el;
+		const float w = Wsum[e];
+		if (w == 0.f) continue;
+		const unsigned char *m = vmask + (size_t)e_class[e] * npix;
+		const float *Pe = P + (size_t)e * ldk, *Ye = Yp + (size_t)(e - e0) * ldk;
+		float a = 0.f, x = 0.f;
+		for (int p = threadIdx.x; p < npix; p += blockDim.x)
+			if (m[p])
+			{
+				const float pr = Pe[p], pi = Pe[npix + p], c = cw[p];
+				a += c * c * (pr * pr + pi * pi);
+				x += pr * Ye[p] + pi * Ye[npix + p];
+			}
+		aa += (double)w * a;
+		xa += x;
+	}
+	__shared__ double sa[FAST_BLOCK], sx[FAST_BLOCK];
+	sa[threadIdx.x] = aa; sx[threadIdx.x] = xa;
+	__syncthreads();
+	for (int j = blockDim.x / 2; j > 0; j >>= 1)
+	{
+		if (threadIdx.x < j) { sa[threadIdx.x] += sa[threadIdx.x + j]; sx[threadIdx.x] += sx[threadIdx.x + j]; }
+		__syncthreads();
+	}
+	if (threadIdx.x == 0) { AA[b] = sa[0]; XA[b] = sx[0]; }
+}
+
 __global__ void subset_aaraw(
 		const float * __restrict__ P, int ldk, const float * __restrict__ Wsum,
 		const int * __restrict__ ne, const long * __restrict__ ebase, int npix, int ldp2,
@@ -1402,7 +1449,7 @@ __global__ void subset_backproject(
 // Contributions are summed in a shared-memory hash table (voxel index -> real, imag, weight) and every distinct voxel
 // is then added to the global arrays once. Same contributions as subset_backproject, only the summation order differs.
 // If the table overflows (very broad posteriors), contributions go straight to global memory.
-template <int TBITS>
+template <int TBITS, bool GROUPED = false>
 __global__ void subset_backproject_hash(
 		const float * __restrict__ Un, int ldk, const float * __restrict__ Wsum,
 		const float * __restrict__ Q, int ldp2, const int * __restrict__ e_orient,
@@ -1410,8 +1457,17 @@ __global__ void subset_backproject_hash(
 		const int * __restrict__ porder, int npix, int pgroup,
 		const long * __restrict__ pebase, const int * __restrict__ pne, int b0, long e0,
 		XFLOAT *g_model_real, XFLOAT *g_model_imag, XFLOAT *g_model_weight,
-		int max_r2, XFLOAT padding_factor, unsigned mdl_x, unsigned mdl_y, int mdl_inity, int mdl_initz, int mdl_z)
+		int max_r2, XFLOAT padding_factor, unsigned mdl_x, unsigned mdl_y, int mdl_inity, int mdl_initz, int mdl_z,
+		// several classes: blocks are (particle, class) groups; gpart = particle of the group (for Q), gcls = its class,
+		// whose arrays are mreal/mimag/mweight[gcls] (all classes have the same dimensions)
+		const int * __restrict__ gpart = NULL, const int * __restrict__ gcls = NULL,
+		XFLOAT * const * __restrict__ mreal = NULL, XFLOAT * const * __restrict__ mimag = NULL, XFLOAT * const * __restrict__ mweight = NULL)
 {
+	if (GROUPED)
+	{
+		const int c = gcls[b0 + blockIdx.x];
+		g_model_real = mreal[c]; g_model_imag = mimag[c]; g_model_weight = mweight[c];
+	}
 	constexpr int TS = 1 << TBITS;
 	const int ncorner = (mdl_z > 1) ? 8 : 4;   // 2D models: single z plane
 	extern __shared__ unsigned char fast_bp_smem[];
@@ -1419,9 +1475,10 @@ __global__ void subset_backproject_hash(
 	float *vr = (float *)(keys + TS), *vi = vr + TS, *vw = vi + TS;
 	for (int t = threadIdx.x; t < TS; t += blockDim.x) { keys[t] = 0xffffffffu; vr[t] = 0.f; vi[t] = 0.f; vw[t] = 0.f; }
 	__syncthreads();
-	const int b = b0 + blockIdx.x;
-	const long eb = pebase[b];
-	const int ne = pne[b];
+	const int g = b0 + blockIdx.x;
+	const int b = GROUPED ? gpart[g] : g;
+	const long eb = pebase[g];
+	const int ne = pne[g];
 	const int q0 = blockIdx.y * pgroup, q1 = min(npix, q0 + pgroup);
 	const int nq = q1 - q0;
 	const size_t xy = (size_t)mdl_x * mdl_y;

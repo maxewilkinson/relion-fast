@@ -52,10 +52,13 @@ Expectation step (per batch of 2048 particles per MPI rank):
      bank") and backprojected once at the end of the iteration.
    * *Subset route* (peaked posteriors, and all local searches). Each particle gets its own list
      of fine orientations (children of its significant coarse samples), with per-particle GEMMs
-     and direct backprojection. With several classes (3D classification), the subset route is used when the dense
-     route cannot take every particle (more than 150,000 fine orientations, e.g. healpix order 3): the projections,
-     scale-correction sums and backprojections are then done class by class. Before December 2026 these particles
-     went through RELION's own fine pass (`RELION_FAST_SUBSET_MULTICLASS=0` restores this).
+     and direct backprojection. With several classes, the subset route is used for 3D classification when the dense
+     route cannot take every particle (more than 150,000 fine orientations, e.g. healpix order 3), and for 2D and 3D
+     classification with `--maxsig` (at most that many significant coarse samples per particle, where the dense route
+     would compute all fine orientations). Each entry is projected with its class's reference and backprojected into
+     its class; the scale-correction sums use each class's resolution mask, as in RELION. Before December 2026 these
+     particles went through RELION's own fine pass (3D) or the dense route (2D); `RELION_FAST_SUBSET_MULTICLASS=0`
+     restores this.
 
    Both routes compute exactly the statistics of RELION's `storeWeightedSums`: wdiff2 (sigma2
    noise), norm and scale corrections, offsets, pdf_direction, metadata, and so on.
@@ -102,8 +105,9 @@ routes), local searches, the final combined-halves iteration, and 3D classificat
 | local search (20k, healpix 6) | 100% | LL identical; half-map corr 0.999999; FSC identical |
 | final iteration (20k, Nyquist) | 100% | final map corr 0.99994; FSC difference < 0.001; same resolution |
 | 3D classification K=3 (5k) | 99.9% | 99.96% same class; class distributions to 1e-4; map corr 0.999999 |
-| 3D classification K=4, healpix 3, subset route vs RELION's fine pass (2k, 1 iteration) | 100% | 100% same class; per-particle scale-correction sums to 1e-4; map corr 1.00000; LL identical |
-| same, 100k particles, 2 iterations (3 runs: new, old, old) | as old vs old | same class 91.0-92.6% (old vs old 92.9%); map corr 0.99962-0.99987 (old vs old 0.99971-0.99988); class distributions to 1e-3 |
+| 3D classification K=4, healpix 3, subset route vs RELION's fine pass (2k, 1 iteration) | 100% | 100% same class; map corr 1.00000; LL identical; group scales to 2e-4 |
+| 2D classification K=200, `--maxsig 10`, subset vs dense route (20k, 1 iteration) | 100% (psi) | 99.97% same class; class averages corr 1.00000; LL identical; group scales to 4e-4 |
+| same 3D test, 100k particles, 2 iterations (3 runs: new, old, old) | as old vs old | same class 91.0-92.6% (old vs old 92.9%); map corr 0.99962-0.99987 (old vs old 0.99971-0.99988); class distributions to 1e-3 |
 | CC first iteration (20k) | 99.9% | half-map corr 0.99997 |
 
 Two complete, independent auto-refinements (standard vs fast, same input and random seed) reach the same final
@@ -179,6 +183,11 @@ VDAM: 200 mini-batch iterations, 1 process x 18 threads), 1 x A100:
 | VDAM, one mini-batch iteration | 12-14 s | 2.6-3 s |
 | VDAM, final (all-particle) iteration | 214 s | 20 s |
 | VDAM, complete run (200 iterations) | 1434 s | 268 s |
+
+With `--maxsig` (EM), only the children of each particle's few significant coarse samples are computed (subset route):
+1,931,525 particles, box 120, K=200, `--maxsig 10 --psi_step 12 --offset_range 5`, 3 MPI x 6 threads on one A40,
+continued from iteration 10 of a run that took 106 min per iteration with `relion_refine_mpi` on an H200: expectation
+step 1981 s with the dense route, 305 s with the subset route (one iteration in 6.3 min, including start-up).
 
 The complete runs end in equivalent states (independent runs of 2D classification do not give identical classes):
 EM 31 / 35 classes with more than 0.5% of the particles (standard / fast), median estimated resolution of the 50
@@ -361,7 +370,7 @@ route processes very broad posteriors in groups of at most 12.6 million (particl
 | `RELION_FAST_DENSE_DEFER_GB` | 6 | GPU memory used to collect broad-posterior particles before backprojecting |
 | `RELION_FAST_BP_HASH` | 1 | 0 = plain atomic backprojection in the subset route |
 | `RELION_FAST_SUBSET_SHIFTED_MB` | 1536 | GPU memory for the shifted images of a sub-batch of particles (fine passes) |
-| `RELION_FAST_SUBSET_MULTICLASS` | 1 | 0 = 3D classification with more than 150,000 fine orientations uses RELION's fine pass for the particles the dense route does not take (as before December 2026) |
+| `RELION_FAST_SUBSET_MULTICLASS` | 1 | 0 = no subset route with several classes (as before December 2026): 3D classification with more than 150,000 fine orientations uses RELION's fine pass for the particles the dense route does not take, 2D classification with `--maxsig` the dense route |
 | `RELION_FAST_VERBOSE` | 0 | 1 = print detailed timings and route statistics (CPU expectation: time per stage) |
 | `RELION_FAST_READ_THREADS` | max(16, threads) | threads reading the images of a batch (CPU expectation step) |
 | `RELION_FAST_FFTW_THREADS` | 1 | 0 = single-threaded FFTW for reference maps and reconstructions (as in RELION) |
