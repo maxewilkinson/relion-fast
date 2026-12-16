@@ -19,6 +19,7 @@
  ***************************************************************************/
 #include "src/ml_optimiser_mpi.h"
 #include <sched.h>
+#include <unistd.h>
 #include "src/acc/cuda/cuda_fast_expectation.h" // (plain C++; also needed without CUDA for fastVerbose)
 #include "src/ml_optimiser.h"
 #ifdef _CUDA_ENABLED
@@ -51,6 +52,48 @@
 		#define RCTIC(timer,label)
     	#define RCTOC(timer,label)
 #endif
+
+// relion_refine_fast: wait without keeping a CPU busy. MPI implementations poll while a process waits in MPI_Recv or
+// MPI_Barrier (also with mpi_yield_when_idle), so the leader during the whole expectation step, and the processes that
+// have finished their classes in the maximization step, each took a CPU from the threads of the others (CPU Blush:
+// one polling process on 18 CPUs made an 18-thread run of the network 1.8x slower). These only change when the
+// waiting process notices the message, not the results. RELION_FAST_SLEEPY_WAIT=0 switches them off.
+static bool fastSleepyWait()
+{
+	static int on = -1;
+	if (on < 0)
+	{
+		const char *e = getenv("RELION_FAST_SLEEPY_WAIT");
+		on = (e != NULL && atoi(e) == 0) ? 0 : 1;
+	}
+	return on == 1;
+}
+
+static void fastSleepyBarrier(MPI_Comm comm)
+{
+	MPI_Request req;
+	MPI_Ibarrier(comm, &req);
+	int done = 0;
+	MPI_Test(&req, &done, MPI_STATUS_IGNORE);
+	for (long n = 0; !done; n++)
+	{
+		usleep(n < 1000 ? 100 : 1000);
+		MPI_Test(&req, &done, MPI_STATUS_IGNORE);
+	}
+}
+
+// Returns when a message from source with this tag can be received
+static void fastSleepyProbe(int source, int tag, MPI_Comm comm)
+{
+	int flag = 0;
+	MPI_Status st;
+	MPI_Iprobe(source, tag, comm, &flag, &st);
+	for (long n = 0; !flag; n++)
+	{
+		usleep(n < 1000 ? 50 : 200);
+		MPI_Iprobe(source, tag, comm, &flag, &st);
+	}
+}
 
 void MlOptimiserMpi::read(int argc, char **argv)
 {
@@ -1475,6 +1518,8 @@ void MlOptimiserMpi::expectation()
 				icheck++;
 
 				// Receive a job request from a follower
+				if (fast_mode && fastSleepyWait())
+					fastSleepyProbe(MPI_ANY_SOURCE, MPITAG_JOB_REQUEST, MPI_COMM_WORLD);
 				node->relion_MPI_Recv(MULTIDIM_ARRAY(first_last_nr_images), MULTIDIM_SIZE(first_last_nr_images), MPI_LONG, MPI_ANY_SOURCE, MPITAG_JOB_REQUEST, MPI_COMM_WORLD, status);
 				// Which follower sent this request?
 				int this_follower = status.MPI_SOURCE;
@@ -2807,7 +2852,10 @@ void MlOptimiserMpi::maximization()
 #ifdef DEBUG
 	std::cerr << "rank= "<<node->rank<<" has reached barrier of reconstruction" << std::endl;
 #endif
-	MPI_Barrier(MPI_COMM_WORLD);
+	if (fast_mode && fastSleepyWait())
+		fastSleepyBarrier(MPI_COMM_WORLD);
+	else
+		MPI_Barrier(MPI_COMM_WORLD);
 
 #ifdef DEBUG
 	std::cerr << "All classes have been reconstructed" << std::endl;

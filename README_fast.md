@@ -191,6 +191,10 @@ RELION's CPU expectation code for these runs and makes it, and everything around
   after each reconstruction destroys FFTW's threaded planner, so all later plans were single-threaded; this is
   avoided. The loops over the padded map (gridding correction, padding, sign change, copy within r_max) also use all
   threads.
+* **Waiting without polling**: MPI processes that wait (the leader during the expectation step, the processes that
+  have finished their classes in the maximization step) used to keep a CPU busy polling, which slowed the threads of
+  the others (one polling process made Blush on 18 CPU threads 1.8x slower); they now sleep while they wait
+  (`RELION_FAST_SLEEPY_WAIT=0`: as RELION). With Blush on the CPU: 223 s -> 190 s for the run below.
 * **Blush** (classification): `relion_python_blush` runs `relion_blush_fast.py`, the same model and maths with a much
   faster preparation of its input (RELION's Blush resamples the whole padded box in float64 with a single-threaded
   640^3 FFT, while holding the GPU). Output equal to RELION's Blush within 2e-7 (relative). When the expectation step
@@ -236,9 +240,9 @@ CPU or GPU (20,000 particles on local disk, K=4, Blush, 5 iterations, 18 CPUs an
 
 | setup | total | per iteration (expectation, maximization) |
 |---|---|---|
-| no GPU, 3 x 6 (Blush on the CPU) | 223 s | 46-48 s (10 s, 35 s) |
-| no GPU, 5 x 3 | 222 s | 43 s (12-14 s, 27-31 s) |
-| *Use GPU acceleration*: Yes (`--gpu`), 3 x 6: maps and Blush on the GPU | 110 s | 21-22 s (9-10 s, 9-10 s) |
+| no GPU, 3 x 6 (Blush on the CPU) | 190 s | 37-40 s (10 s, 26-29 s) |
+| no GPU, 5 x 3 | 222 s | 42-44 s (12-14 s, 27-31 s) |
+| *Use GPU acceleration*: Yes (`--gpu`), 3 x 6: maps and Blush on the GPU | 105 s | 19-21 s (8-10 s, 9-10 s) |
 | no `--gpu`, but a GPU visible (Blush still uses it) | 114 s | 21-23 s |
 | `relion_refine_mpi --gpu`, 3 x 6 | | 156-160 s |
 
@@ -329,6 +333,7 @@ are now kept below 1.5 GB (`RELION_FAST_SUBSET_SHIFTED_MB`).
 | `RELION_FAST_MAP_THREADS` | 1 | 0 = single-threaded loops when making the reference maps on the CPU |
 | `RELION_FAST_BLUSH` | 1 | 0 = run RELION's own Blush (`relion_blush`) |
 | `RELION_FAST_BLUSH_REFINE` | 1 | 0 = run RELION's own Blush for refinement (half maps) only |
+| `RELION_FAST_SLEEPY_WAIT` | 1 | 0 = MPI processes poll while they wait (leader in the expectation step, maximization) |
 | `RELION_FAST_BLUSH_THREADS` | node's threads / followers | CPU threads of Blush (when it runs without a GPU) |
 | `RELION_FAST_BLUSH_PERSIST` | 1 | 0 = start `relion_python_blush` for every class (as RELION does) instead of once (CPU expectation step only) |
 | `RELION_FAST_FOLLOWER_THREADS` | 1 | 0 = MPI followers use `--j` threads in the CPU expectation step (not the leader's too) |
