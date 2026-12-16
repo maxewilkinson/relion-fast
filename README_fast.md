@@ -699,6 +699,21 @@ and classification use one GPU well with two worker processes; polishing: see
 [Bayesian polishing](#bayesian-polishing-relion_motion_refine), about 6.5 GB per MPI process for 40-frame K3 movies).
 The values for CTF refinement were not benchmarked.
 
+Memory measured in these benchmarks (peak resident memory of all processes of the job, without page cache; the
+memory that SLURM's accounting reports, MaxRSS in `sacct`, includes the page cache here and usually equals the
+requested memory, so it cannot be used to size jobs):
+
+| job | settings | peak memory |
+|---|---|---|
+| 3D auto-refine with Blush | 136,568 particles, box 320, `--pad 2`, 3 MPI x 6 threads | 22 GB (36 GB in the final iteration) |
+| 3D auto-refine with RELION's Blush (for comparison) | same | 35 GB in iteration 11-12 |
+| 3D classification without alignment, Blush | 136,614 particles, box 320, K=4, 3 x 8 / 5 x 12 | 17 GB / 23 GB |
+| 3D classification without alignment, `relion_refine_mpi` (for comparison) | same, 3 x 8 / 5 x 12 | 38 GB / 75 GB |
+| Polishing | 40-frame K3 movies (4092 x 5760), 6 x 8 | 39 GB (about 6.5 GB per MPI process) |
+
+The large arrays of refinement and classification grow with the box size cubed (box 400: about twice box 320) and,
+for classification, with the number of classes per worker process; the polishing memory grows with the movie size.
+
 3D classification without alignment (`--skip_align`) does not use a GPU for the particles (see
 [above](#3d-classification-without-alignment---skip_align)). To run it on the cpu partition, set *Use GPU
 acceleration* to No, and on the Running tab K+1 MPI processes (or 3 on small nodes) with the node's CPUs shared
