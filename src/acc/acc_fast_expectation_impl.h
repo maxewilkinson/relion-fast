@@ -645,6 +645,8 @@ public:
 		if (e != NULL) subset_enabled = (atoi(e) != 0);
 		e = getenv("RELION_FAST_SUBSET_MAX_MB");
 		if (e != NULL) subset_max_bytes = (size_t)(atof(e) * 1024. * 1024.);
+		e = getenv("RELION_FAST_SUBSET_SHIFTED_MB");
+		if (e != NULL) subset_shifted_max_bytes = (size_t)(atof(e) * 1024. * 1024.);
 	}
 
 	static bool denseSupported(MlOptimiser *baseMLO)
@@ -739,6 +741,7 @@ public:
 			// What is left of the engine's share of the GPU memory (MlOptimiser::fastGpuReserveBytes) after the buffers
 			// it holds now (coarse search, image preparation; all buffers are freed at the end of every iteration),
 			// the subset route (two buffers of up to subset_max_bytes) and a margin
+			// (the shifted images, at most subset_shifted_max_bytes, are shared with the dense route: in workBytes)
 			const size_t other = devBufBytes() + 2 * subset_max_bytes + ((size_t)512 << 20);
 			const size_t min_budget = (size_t)4 << 30;
 			const size_t left = engine_reserve_bytes > other + min_budget ? engine_reserve_bytes - other : min_budget;
@@ -1056,6 +1059,8 @@ public:
 
 		size_t maxD = (size_t)1536 << 20;
 		int Bs = std::max(1, (int)std::min((size_t)nd, maxD / ((size_t)nof * ntf * sizeof(float))));
+		// and the shifted images (df_Y, df_Z, df_V), as in the subset route
+		Bs = std::max(1, std::min(Bs, (int)(subset_shifted_max_bytes / std::max((size_t)1, (size_t)3 * ldkf * ntf * sizeof(float)))));
 		int ldo = nof;
 		const float one = 1.f, zero = 0.f;
 		cublasComputeType_t ct = use_tf32 ? CUBLAS_COMPUTE_32F_FAST_TF32 : CUBLAS_COMPUTE_32F;
@@ -1405,6 +1410,9 @@ public:
 	// Projections of a particle's significant fine orientations in the subset route are at most this size (bytes):
 	// sub-batches stay below it, and particles that alone would need more go to the dense route
 	size_t subset_max_bytes = (size_t)768 << 20;
+	// The shifted images of a sub-batch (three buffers of pixels x fine translations per particle) are at most this
+	// size together (bytes); at full size with many translations, 128 particles needed 7.4 GB (box 320)
+	size_t subset_shifted_max_bytes = (size_t)1536 << 20;
 	long dense_all_max_orient = 150000;
 	// VDAM (--grad): pseudo half-sets (particles part_id%2 into class volumes iclass + half*K) and residual backprojection
 	int dense_halves = 1, dense_half_split = -1, nr_classes_c = 1;
@@ -1581,12 +1589,14 @@ public:
 
 		// ---- sub-batches bounded by memory
 		size_t maxPbytes = subset_max_bytes;
+		const size_t shifted_per_particle = (size_t)3 * ldkf * ntf * sizeof(float); // df_Y, df_Z, df_V
+		const int nb_max = (int)std::max((size_t)1, std::min((size_t)128, subset_shifted_max_bytes / std::max((size_t)1, shifted_per_particle)));
 		int b0 = 0;
 		while (b0 < ns)
 		{
 			int b1 = b0;
 			size_t pbytes = 0;
-			while (b1 < ns && (b1 - b0) < 128)
+			while (b1 < ns && (b1 - b0) < nb_max)
 			{
 				size_t add = (size_t)ne[b1] * ldkf * sizeof(float);
 				if (b1 > b0 && pbytes + add > maxPbytes) break;

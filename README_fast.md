@@ -223,7 +223,10 @@ reconstruct images, optics groups with different box or pixel sizes, and anisotr
 cases the run behaves exactly like `relion_refine`.
 
 Fixed in December 2026: 3D classification with several classes could stop with "CUDA error: invalid configuration
-argument" (more than 65535 orientations put in the y dimension of a kernel launch grid; now in x).
+argument" (more than 65535 orientations put in the y dimension of a kernel launch grid; now in x). The final
+iteration of auto-refine could run out of GPU memory with large boxes (box 320, 2 processes on a 48 GB GPU): the
+shifted images of up to 128 particles at full size and with all fine translations (7.4 GB) were not limited; they
+are now kept below 1.5 GB (`RELION_FAST_SUBSET_SHIFTED_MB`).
 
 ## Environment variables (all optional)
 
@@ -241,6 +244,7 @@ argument" (more than 65535 orientations put in the y dimension of a kernel launc
 | `RELION_FAST_DENSE_DEFER` | 1 | 0 = backproject dense-route slice banks once per batch |
 | `RELION_FAST_DENSE_DEFER_GB` | 6 | GPU memory used to collect broad-posterior particles before backprojecting |
 | `RELION_FAST_BP_HASH` | 1 | 0 = plain atomic backprojection in the subset route |
+| `RELION_FAST_SUBSET_SHIFTED_MB` | 1536 | GPU memory for the shifted images of a sub-batch of particles (fine passes) |
 | `RELION_FAST_VERBOSE` | 0 | 1 = print detailed timings and route statistics (CPU expectation: time per stage) |
 | `RELION_FAST_READ_THREADS` | max(16, threads) | threads reading the images of a batch (CPU expectation step) |
 | `RELION_FAST_FFTW_THREADS` | 1 | 0 = single-threaded FFTW for reference maps and reconstructions (as in RELION) |
