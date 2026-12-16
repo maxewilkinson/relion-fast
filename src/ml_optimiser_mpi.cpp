@@ -102,7 +102,7 @@ void MlOptimiserMpi::initialise()
 
 	// relion_refine_fast: the leader does not process particles and does not run Blush, so its share of the threads
 	// of a node (MPI processes on the node x --j, at most the CPUs this process may use) is given to the followers on
-	// that node, for the CPU expectation step (e.g. --skip_align) and for Blush (classification).
+	// that node, for the CPU expectation step (e.g. --skip_align) and for Blush.
 	// RELION_FAST_FOLLOWER_THREADS=0 and RELION_FAST_BLUSH_THREADS=<n> override this.
 	if (fast_mode)
 	{

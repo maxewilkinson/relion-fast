@@ -214,6 +214,28 @@ Benchmarks (box 320, 0.963 A/pixel, K=4, `--skip_align`, Blush, `--pad 2`):
 | 20,000 particles on local SSD, 3 MPI x 6 threads (18 CPUs), Blush on an A40 | 156-160 s per iteration | 20-23 s per iteration |
 | 136,614 particles on /data1, 3 MPI x 8 threads on a 24-CPU node, Blush on the CPU, 4 iterations | 1415 s, 38 GB | 274 s, 17 GB |
 
+MPI processes x threads (`relion_refine_fast_mpi` unless noted, the same 136,614 particles, K=4, 4 iterations,
+Blush on the CPU, cpu partition; memory = peak resident memory of the whole job, without page cache):
+
+| CPUs | MPI x threads | wall time | peak memory |
+|---|---|---|---|
+| 24 | 2 x 12 | 397 s | 9.3 GB |
+| 24 | **3 x 8** | 282 s | 16.6 GB |
+| 24 | 5 x 5 | 266 s | 32 GB |
+| 24 | 9 x 3 | 306 s | 41 GB |
+| 52 | 1 x 52 | 278 s * | 9.3 GB |
+| 52 | 3 x 17 | 155 s | 13.2 GB |
+| 52 | **5 x 12** | 118 s | 23.2 GB |
+| 52 | 9 x 6 | 124 s | 40.5 GB |
+| 52 | 13 x 4 | 194 s * | 61 GB |
+| 52 | 5 x 12, `relion_refine_mpi` | 471 s | 75 GB |
+
+(* on another node type; the other 52-CPU runs ran on the same node.) With K classes, K+1 MPI processes give every
+class its own process in the maximization step (Blush, reconstruction); more processes only add memory. On 24 CPUs,
+3 x 8 is the better choice (5 x 5 is 6% faster but needs twice the memory); on 52 CPUs, 5 x 12. Memory grows by
+about 5-8 GB per MPI worker at box 320 with K=4 (each worker holds the K reconstructions at the padded size, plus
+Blush). Run-to-run variation between nodes of the same type is about 15%.
+
 ## Blush in 3D auto-refine
 
 With `relion_refine_fast`, refinement Blush also goes through `relion_blush_fast.py`. RELION's Blush computes the
@@ -634,4 +656,10 @@ the benchmarks above (motion correction is limited by reading the movies, about 
 and classification use one GPU well with two worker processes; polishing: see
 [Bayesian polishing](#bayesian-polishing-relion_motion_refine), about 6.5 GB per MPI process for 40-frame K3 movies).
 The values for CTF refinement were not benchmarked.
+
+3D classification without alignment (`--skip_align`) does not use a GPU for the particles (see
+[above](#3d-classification-without-alignment---skip_align)). To run it on the cpu partition, set *Use GPU
+acceleration* to No, and on the Running tab K+1 MPI processes (or 3 on small nodes) with the node's CPUs shared
+between them, and less memory: 136,614 particles at box 320, K=4, with Blush took 17 GB with 3 x 8 (24 CPUs) and
+23 GB with 5 x 12 (52 CPUs); allow about 8 GB per worker process plus 25% (more for larger K or boxes).
 

@@ -2123,8 +2123,10 @@ void MlOptimiser::initialiseGeneral(int rank)
     else
         blush_args = blush_args + " --gpu -1 ";
 
-    // relion_refine_fast: faster Blush for 3D classification (scripts/blush_fast.py, which relion_python_blush runs
-    // when RELION_FAST_BLUSH_MODE=1), using this process's threads. RELION_FAST_BLUSH=0 runs relion_blush as it is.
+    // relion_refine_fast: faster Blush for 3D classification and refinement (scripts/blush_fast.py, which
+    // relion_python_blush runs when RELION_FAST_BLUSH_MODE=1), using this process's threads. RELION_FAST_BLUSH=0 runs
+    // relion_blush as it is. One persistent Blush process per MPI process when the expectation step runs on the CPU
+    // (with a GPU expectation step, the GPU memory of the fast engine is planned without it).
     if (fast_mode && do_blush)
     {
         setenv("RELION_FAST_BLUSH_MODE", "1", 1);
