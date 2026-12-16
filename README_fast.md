@@ -259,8 +259,23 @@ Timings and memory (box 320, padding 2, 2,000 particles, 3 MPI x 6 threads, A40)
 | reconstructions of one Blush call, early / final iteration | 26 s / 27 s | 1.3 s / 9.6 s |
 | peak memory of one Blush process (final iteration) | 19.9 GB | 11.2 GB |
 
+The full data set (136,568 polished particles of the same sample, box 320, `--pad 2`, `--blush`, 3 MPI x 6 threads,
+one A40, particles on local disk): the complete auto-refine took 88 min (22 iterations + the final one, 3.28 A;
+expectation steps 3769 s, maximization steps 412 s in total), peak memory 36 GB (in the final iteration), up to
+20.5 GB of GPU memory per worker process. Continued from the same checkpoint (iteration 10) for two iterations:
+
+| | RELION's Blush | relion_blush_fast.py |
+|---|---|---|
+| maximization step, iterations 11 and 12 | 99.7 s, 70.5 s | 19.0 s, 19.1 s |
+| peak memory of the job | 34.9 GB | 22.5 GB |
+| half maps of iterations 11 and 12 | | correlation 1.000000 with RELION's Blush |
+
+so RELION's Blush would have added 20-30 min to the 88 min. (For comparison, the original refinement of these
+particles with `relion_refine_mpi`, without Blush and with `--pad 1`, took 2 h on the cluster.)
+
 The two half maps run Blush at the same time in two MPI processes, so count the Blush memory twice when you set the
-job's memory (box 400: about x2). `RELION_FAST_BLUSH_REFINE=0` runs RELION's Blush for refinement.
+job's memory (box 400: about x2). `RELION_FAST_BLUSH_REFINE=0` runs RELION's Blush for refinement. (Note: when a
+refinement is continued on the command line with `--continue`, `--blush` has to be given again; the GUI does this.)
 
 
 ## Fallbacks (iterations that use the standard code)
