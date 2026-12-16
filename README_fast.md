@@ -153,7 +153,9 @@ FSC, writing files: about 2 s per iteration).
 | `relion_refine_fast_mpi`, one A40 | 12 min | 691 s (coarse pass 282 s, subset route 327 s) |
 
 Peak memory of the whole job on the 100k-particle subset: 9 GB before, 3.7 GB now (RELION's fine pass kept large
-per-particle arrays).
+per-particle arrays). On that subset, 3 MPI x 6 threads (two processes on the GPU) was fastest: expectation 56 s
+per iteration, against 64-67 s with 2 x 9; 5 x 3 (four processes on one 48 GB GPU) runs out of GPU memory for this
+job (K=4, healpix order 3), with or without the change.
 
 Known remaining inefficiency: on large datasets, the first iteration at a finer healpix order can have thousands of
 particles with very broad posteriors. Their slice banks are backprojected in several flushes (`RELION_FAST_DENSE_DEFER_GB`,
