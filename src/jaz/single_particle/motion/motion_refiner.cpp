@@ -19,6 +19,8 @@
  ***************************************************************************/
 
 #include "motion_refiner.h"
+#include <set>
+#include <unistd.h>
 
 #include <src/jaz/optimization/lbfgs.h>
 #include <src/jaz/single_particle/image_log.h>
@@ -63,6 +65,7 @@ void MotionRefiner::read(int argc, char **argv)
 	micrographHandler.firstFrame = textToInteger(parser.getOption("--first_frame", "First move frame to process", "1")) - 1;
 	micrographHandler.lastFrame = textToInteger(parser.getOption("--last_frame", "Last movie frame to process (default is all)", "-1")) - 1;
 	only_do_unfinished = parser.checkOption("--only_do_unfinished", "Skip those steps for which output files already exist.");
+	do_slurm_array = parser.checkOption("--slurm_array", "Run as one task of a SLURM job array: the tasks share the micrographs (in blocks); the last task to finish writes the output files");
 	verb = textToInteger(parser.getOption("--verb", "Verbosity", "1"));
 	
 	motionEstimator.read(parser, argc, argv);
@@ -119,6 +122,12 @@ void MotionRefiner::init()
 	{
 		outPath += "/";
 	}
+
+	recombinerReady = false;
+	slurm_array.initialise(do_slurm_array, outPath, verb);
+	if (slurm_array.active && motionParamEstimator.anythingToDo())
+		REPORT_ERROR("--slurm_array: parameter training runs as one job (set the number of array tasks to 1).");
+	if (slurm_array.active && slurm_array.task > 0) verb = 0;   // the first task reports the progress
 	
 	if (verb > 0) std::cout << " + Reading " << starFn << "..." << std::endl;
 	
@@ -352,6 +361,12 @@ void MotionRefiner::init()
 
 void MotionRefiner::run()
 {
+	if (slurm_array.active)
+	{
+		finishSlurmArray(runSlurmArray(0, 1));
+		return;
+	}
+
 	if (estimateParams)
 	{
 		motionParamEstimator.run();
@@ -479,19 +494,57 @@ void MotionRefiner::combineEPSAndSTARfiles()
 
 	std::vector<int> n_OgPresent(obsModel.numberOfOpticsGroups(), 0);
 	std::vector<int> n_OgAbsent(obsModel.numberOfOpticsGroups(), 0);
-	for (long g = 0; g < allMdts.size(); g++)
+	// The per-micrograph files are checked and read with several threads in chunks (many small files on network
+	// file systems; RELION_POLISH_META_THREADS, default 32) and used in micrograph order as before
+	const char *meta_env = getenv("RELION_POLISH_META_THREADS");
+	const int meta_threads = std::max(1, (meta_env != NULL) ? atoi(meta_env) : 32);
+	const long chunk = 8 * meta_threads;
+	std::vector<char> has_eps(chunk), has_star(chunk);
+	std::vector<MetaDataTable> chunk_mdt(chunk);
+
+	for (long g0 = 0; g0 < (long)allMdts.size(); g0 += chunk)
 	{
+	const long g1 = std::min((long)allMdts.size(), g0 + chunk);
+	bool failed = false;
+	std::string err;
+
+	#pragma omp parallel for num_threads(meta_threads) schedule(dynamic)
+	for (long g = g0; g < g1; g++)
+	{
+		const long i = g - g0;
+		try
+		{
+			FileName fn_root = getOutputFileNameRoot(outPath, allMdts[g]);
+			has_eps[i] = exists(fn_root+"_tracks.eps");
+			has_star[i] = frameRecombiner.doingRecombination() && exists(fn_root+"_shiny" + frameRecombiner.getOutputSuffix() + ".star");
+			chunk_mdt[i].clear();
+			if (has_star[i]) chunk_mdt[i].read(fn_root+"_shiny" + frameRecombiner.getOutputSuffix() + ".star");
+		}
+		catch (RelionError &e)
+		{
+			#pragma omp critical(combine_eps_star_error)
+			{
+				if (!failed) err = e.msg;
+				failed = true;
+			}
+		}
+	}
+
+	if (failed) REPORT_ERROR(err);
+
+	for (long g = g0; g < g1; g++)
+	{
+		const long i = g - g0;
 		FileName fn_root = getOutputFileNameRoot(outPath, allMdts[g]);
-		
-		if (exists(fn_root+"_tracks.eps"))
+
+		if (has_eps[i])
 		{
 			fn_eps.push_back(fn_root+"_tracks.eps");
 		}
-		
-		if (frameRecombiner.doingRecombination() && exists(fn_root+"_shiny" + frameRecombiner.getOutputSuffix() + ".star"))
+
+		if (has_star[i])
 		{
-			MetaDataTable mdt;
-			mdt.read(fn_root+"_shiny" + frameRecombiner.getOutputSuffix() + ".star");
+			MetaDataTable &mdt = chunk_mdt[i];
 			mdtAll.append(mdt);
 
 			FOR_ALL_OBJECTS_IN_METADATA_TABLE(mdt)
@@ -509,6 +562,7 @@ void MotionRefiner::combineEPSAndSTARfiles()
 				n_OgAbsent[obsModel.getOpticsGroup(allMdts[g])]++;
 			}
 		}
+	}
 	}
 	
 	if (fn_eps.size() > 0)
@@ -712,3 +766,154 @@ std::vector<int> MotionRefiner::getBackwardIndices(const std::vector<bool>& sele
 }
 
 
+
+void MotionRefiner::initRecombiner(bool compute_weights)
+{
+	if (recombinerReady) return;
+	frameRecombiner.init(
+		allMdts, verb, reference.s, fc, reference.pixToAng(reference.k_out), reference.angpix,
+		nr_omp_threads, outPath, debug,
+		&reference, &obsModel, &micrographHandler, compute_weights);
+	recombinerReady = compute_weights;
+}
+
+long MotionRefiner::runSlurmArray(int rank, int nranks)
+{
+	const int mgc = chosenMdts.size();
+	const int lastTotalMgForFCC = lastTotalMicrographForFCC();
+	const std::vector<int> total2motion = getForwardIndices(motionUnfinished);
+	const std::vector<int> total2recomb = getForwardIndices(recombUnfinished);
+
+	// Stage 1: the motion of the micrographs used for the B-factors (with their FCCs). Stage 2: the motion of the
+	// other micrographs and the frame recombination of all, which needs the B-factors, i.e. all of stage 1.
+	std::vector<long> todo1, todo2;
+	for (int m = 0; m < mgc; m++)
+	{
+		const bool motion = estimateMotion && motionUnfinished[m];
+		if (motion && m <= lastTotalMgForFCC) todo1.push_back(m);
+		if ((motion && m > lastTotalMgForFCC) || (recombineFrames && recombUnfinished[m])) todo2.push_back(m);
+	}
+	// (every process gets the lists stored by the first one)
+	const std::vector<long> list1 = slurm_array.sharedList("stage1", todo1, mgc);
+	const std::vector<long> list2 = slurm_array.sharedList("stage2", todo2, mgc);
+
+	const bool talk = (rank == 0);   // each task's leader
+	if (talk) SlurmArray::ownLine();
+	if (talk)
+		std::cout << " SLURM array job " << slurm_array.job_id << ", task " << slurm_array.task + 1 << " of "
+		          << slurm_array.count << ": " << list1.size() << " micrographs for the B-factors, then " << list2.size()
+		          << " micrographs to align and/or recombine, shared by all tasks in blocks" << std::endl;
+
+	motionEstimator.setVerbosity(0);
+
+	// Blocks of a stage's list: each process starts with its own consecutive blocks, then takes those nobody has
+	// started, from the end of the list (the end of other processes' own blocks)
+	const int nproc = slurm_array.count * nranks;
+	const int me = slurm_array.task * nranks + rank;
+	std::set<int> processed;   // micrographs (in either stage)
+	long items_done = 0;       // (for the progress bar of all tasks: the items of both stages)
+	slurm_array.initProgressBar(list1.size() + list2.size(), 1, rank, list1.size() + list2.size());
+
+	auto runStage = [&](const std::string &stage, const std::vector<long> &list, bool stage1) -> long
+	{
+		const long n = list.size();
+		if (n == 0) return 0;
+		const long nb = std::min(n, (long)nproc * 8);
+		const long b0 = (nb * me) / nproc, b1 = (nb * (me + 1)) / nproc;
+		std::vector<long> order;
+		for (long b = b0; b < b1; b++) order.push_back(b);
+		for (long b = nb - 1; b >= 0; b--) if (b < b0 || b >= b1) order.push_back(b);
+
+		for (size_t k = 0; k < order.size(); k++)
+		{
+			const long b = order[k];
+			if (!slurm_array.claimBlock(stage, b)) continue;
+
+			const long i0 = (n * b) / nb, i1 = (n * (b + 1)) / nb;
+			for (long i = i0; i < i1; i++)
+			{
+				const int m = list[i];
+				// next movie read in the background
+				if (i + 1 < i1) micrographHandler.prefetchMovie(chosenMdts[list[i+1]], nr_omp_threads);
+
+				if (stage1)
+				{
+					if (motionUnfinished[m])
+						motionEstimator.process(motionMdts, total2motion[m], total2motion[m], true);
+				}
+				else
+				{
+					if (estimateMotion && motionUnfinished[m] && m > lastTotalMgForFCC)
+						motionEstimator.process(motionMdts, total2motion[m], total2motion[m], false);
+
+					if (recombineFrames && recombUnfinished[m])
+					{
+						if (!recombinerReady)
+						{
+							// B-factors from the FCCs of all stage-1 micrographs; one process writes the B-factor files
+							frameRecombiner.write_bfactor_files = slurm_array.claimBlock("bfactor_files", 0);
+							if (verb > 0) SlurmArray::ownLine();
+							initRecombiner(true);
+							frameRecombiner.setVerbosity(0);
+						}
+						frameRecombiner.process(recombMdts, total2recomb[m], total2recomb[m]);
+					}
+				}
+				processed.insert(m);
+				slurm_array.progressBar(++items_done);
+			}
+			slurm_array.blockDone(stage, b, rank);
+		}
+		return nb;
+	};
+
+	const long nb1 = runStage("stage1", list1, true);
+
+	// Wait until all stage-1 blocks are done (by any process). A block that does not finish (its task was stopped)
+	// makes this task give up after RELION_SLURM_ARRAY_STALL_MINUTES (default 60) without progress.
+	if (nb1 > 0 && recombineFrames && list2.size() > 0)
+	{
+		const char *stall_env = getenv("RELION_SLURM_ARRAY_STALL_MINUTES");
+		const double stall_min = (stall_env != NULL) ? textToFloat(stall_env) : 60.0;
+		long last = -1;
+		time_t t_last = time(NULL);
+		while (true)
+		{
+			const long d = slurm_array.countBlocksDone("stage1");
+			if (d >= nb1) break;
+			slurm_array.progressBar(items_done);   // (the bar of all tasks goes on meanwhile)
+			if (d != last)
+			{
+				last = d;
+				t_last = time(NULL);
+			}
+			else if (difftime(time(NULL), t_last) > 60.0 * stall_min)
+			{
+				REPORT_ERROR_STR("--slurm_array: no progress on the B-factor micrographs for " << stall_min
+					<< " minutes (" << d << " of " << nb1 << " blocks done): another array task was probably stopped. "
+					<< "Continue the job to process the rest.");
+			}
+			sleep(10);
+		}
+	}
+
+	runStage("stage2", list2, false);
+	slurm_array.progressBar(items_done, true);
+
+	return processed.size();
+}
+
+void MotionRefiner::finishSlurmArray(long nr_done)
+{
+	if (!slurm_array.taskFinished(nr_done, "micrographs", outPath + "shiny" + frameRecombiner.getOutputSuffix() + ".star and logfile.pdf"))
+		return;
+
+	if (generateStar)
+	{
+		// output pixel and box sizes (this task may not have recombined anything)
+		initRecombiner(false);
+		verb = 1;
+		combineEPSAndSTARfiles();
+	}
+	slurm_array.cleanup();
+}

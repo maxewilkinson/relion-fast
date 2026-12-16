@@ -1011,13 +1011,13 @@ void AutoPicker::deviceInitialise()
 
 void AutoPicker::run()
 {
-	int barstep;
+	int barstep = XMIPP_MAX(1, fn_micrographs.size() / 60);
 	if (verb > 0)
 	{
 		std::cout << " Autopicking ..." << std::endl;
-		init_progress_bar(fn_micrographs.size());
-		barstep = XMIPP_MAX(1, fn_micrographs.size() / 60);
 	}
+	// (SLURM array: progress of all tasks)
+	slurm_array.initProgressBar(fn_micrographs.size(), verb);
 
 	if (useTopazBatches())
 	{
@@ -1033,8 +1033,8 @@ void AutoPicker::run()
 		if (pipeline_control_check_abort_job())
 			exit(RELION_EXIT_ABORTED);
 
-		if (verb > 0 && imic % barstep == 0)
-			progress_bar(imic);
+		if (imic % barstep == 0 || slurm_array.active)
+			slurm_array.progressBar(imic);
 
 		// Check new-style outputdirectory exists and make it if not!
 		FileName fn_oroot = getOutputRootName(fn_micrographs[imic]);
@@ -1060,8 +1060,7 @@ void AutoPicker::run()
 #endif
 	}
 
-	if (verb > 0)
-		progress_bar(fn_micrographs.size());
+	slurm_array.progressBar(fn_micrographs.size());
 
 
 }
@@ -3250,8 +3249,7 @@ void AutoPicker::autoPickTopazBatches(long first, long last, int rank)
 			remove(fn_local_mics[i].c_str());
 		remove(fn_local_pick.c_str());
 
-		if (verb > 0)
-			progress_bar(c1 - first + 1);
+		slurm_array.progressBar(c1 - first + 1);
 	}
 }
 

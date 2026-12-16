@@ -44,6 +44,10 @@ void MotioncorrRunnerMpi::run()
 	divide_equally(fn_micrographs.size(), node->size, node->rank, my_first_micrograph, my_last_micrograph);
 	my_nr_micrographs = my_last_micrograph - my_first_micrograph + 1;
 
+	// (the fast version shows its own progress bar)
+	std::string why_not_fast;
+	const bool use_fast = fast_mode && fastSupported(why_not_fast);
+
     int barstep;
 	if (verb > 0)
 	{
@@ -54,12 +58,10 @@ void MotioncorrRunnerMpi::run()
 		else
 			REPORT_ERROR("Bug: by now it should be clear whether to use MotionCor2 or our own implementation...");
 
-		init_progress_bar(my_nr_micrographs);
+		if (!use_fast) init_progress_bar(my_nr_micrographs);
 		barstep = XMIPP_MAX(1, my_nr_micrographs / 60);
 	}
 
-	std::string why_not_fast;
-	const bool use_fast = fast_mode && fastSupported(why_not_fast);
 	if (fast_mode && !use_fast && verb > 0)
 		std::cout << " relion_run_motioncorr_fast: using the standard code because " << why_not_fast << std::endl;
 	if (use_fast)
@@ -102,7 +104,7 @@ void MotioncorrRunnerMpi::run()
 			plotShifts(fn_micrographs[imic], mic);
 		}
 	}
-	if (verb > 0)
+	if (verb > 0 && !use_fast)
 		progress_bar(my_nr_micrographs);
 
 	MPI_Barrier(MPI_COMM_WORLD);

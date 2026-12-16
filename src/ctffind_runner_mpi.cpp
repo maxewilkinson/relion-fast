@@ -45,13 +45,13 @@ void CtffindRunnerMpi::run()
 		divide_equally(fn_micrographs.size(), node->size, node->rank, my_first_micrograph, my_last_micrograph);
 		my_nr_micrographs = my_last_micrograph - my_first_micrograph + 1;
 
-		int barstep;
+		int barstep = XMIPP_MAX(1, my_nr_micrographs / 60);
 		if (verb > 0)
 		{
             std::cout << " Estimating CTF parameters using Niko Grigorieff's CTFFIND ..." << std::endl;
-			init_progress_bar(my_nr_micrographs);
-			barstep = XMIPP_MAX(1, my_nr_micrographs / 60);
 		}
+		// (SLURM array: progress of all tasks and processes)
+		slurm_array.initProgressBar(my_nr_micrographs, verb, node->rank);
 
 		std::vector<std::string> allmicnames;
 		for (long int imic = my_first_micrograph; imic <= my_last_micrograph; imic++)
@@ -77,13 +77,12 @@ void CtffindRunnerMpi::run()
 				executeCtffind3(imic);
 			}
 
-			if (verb > 0 && imic % barstep == 0)
-				progress_bar(imic);
+			if ((imic - my_first_micrograph) % barstep == 0 || slurm_array.active)
+				slurm_array.progressBar(imic - my_first_micrograph);
 
 		}
 
-		if (verb > 0)
-			progress_bar(my_nr_micrographs);
+		slurm_array.progressBar(my_nr_micrographs);
 	}
 
 	MPI_Barrier(MPI_COMM_WORLD);

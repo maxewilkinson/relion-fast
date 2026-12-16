@@ -39,6 +39,7 @@
 using namespace gravis;
 
 FrameRecombiner::FrameRecombiner()
+:	write_bfactor_files(true)
 {}
 
 void FrameRecombiner::read(IOParser& parser, int argc, char* argv[])
@@ -106,7 +107,8 @@ void FrameRecombiner::init(
 	int nr_omp_threads, std::string outPath, bool debug,
 	ReferenceMap* reference,
 	ObservationModel* obsModel,
-	MicrographHandler* micrographHandler)
+	MicrographHandler* micrographHandler,
+	bool compute_weights)
 {
 	this->verb = verb;
 	this->s_ref = s_ref;
@@ -216,6 +218,8 @@ void FrameRecombiner::init(
 			                 << "You are trying to extract squares of size " << s_mov[og] << " px from the movies and "
 			                 << "scale them up to " << s_out[og] << " px\n");
 		}
+
+		if (!compute_weights) continue;
 
 		// Either calculate weights from FCC or from user-provided B-factors
 		const bool hasBfacs = bfacFn != "";
@@ -566,20 +570,61 @@ std::vector<Image<RFLOAT>> FrameRecombiner::weightsFromFCC(
 	// Compute B/k-factors from all available FCCs (allMdts),
 	// even if only a subset of micrographs (chosenMdts) is being recombined.
 	// TODO: BUG: og_name is not used.
-	for (long g = 0; g < allMdts.size(); g++)
+	// The files are read with several threads in chunks of micrographs (many small files on network file systems;
+	// RELION_POLISH_META_THREADS, default 32) and summed in micrograph order as before
+	const char *meta_env = getenv("RELION_POLISH_META_THREADS");
+	const int meta_threads = std::max(1, (meta_env != NULL) ? atoi(meta_env) : 32);
+	const long chunk = 8 * meta_threads;
+	std::vector<Image<RFLOAT>> chunkCC(chunk), chunkW0(chunk), chunkW1(chunk);
+	std::vector<char> chunkOk(chunk);
+
+	for (long g0 = 0; g0 < (long)allMdts.size(); g0 += chunk)
 	{
-		FileName fn_root = MotionRefiner::getOutputFileNameRoot(outPath, allMdts[g]);
+	const long g1 = std::min((long)allMdts.size(), g0 + chunk);
+	bool failed = false;
+	std::string err;
 
-		if (!( exists(fn_root + "_FCC_cc.mrc")
-			&& exists(fn_root + "_FCC_w0.mrc")
-			&& exists(fn_root + "_FCC_w1.mrc")))
+	#pragma omp parallel for num_threads(meta_threads) schedule(dynamic)
+	for (long g = g0; g < g1; g++)
+	{
+		const long i = g - g0;
+		chunkOk[i] = 0;
+		try
 		{
-			continue;
-		}
+			FileName fn_root = MotionRefiner::getOutputFileNameRoot(outPath, allMdts[g]);
 
-		fccDataMg.read(fn_root + "_FCC_cc.mrc");
-		fccWgh0Mg.read(fn_root + "_FCC_w0.mrc");
-		fccWgh1Mg.read(fn_root + "_FCC_w1.mrc");
+			if (!( exists(fn_root + "_FCC_cc.mrc")
+				&& exists(fn_root + "_FCC_w0.mrc")
+				&& exists(fn_root + "_FCC_w1.mrc")))
+			{
+				continue;
+			}
+
+			chunkCC[i].read(fn_root + "_FCC_cc.mrc");
+			chunkW0[i].read(fn_root + "_FCC_w0.mrc");
+			chunkW1[i].read(fn_root + "_FCC_w1.mrc");
+			chunkOk[i] = 1;
+		}
+		catch (RelionError &e)
+		{
+			#pragma omp critical(weights_from_fcc_error)
+			{
+				if (!failed) err = e.msg;
+				failed = true;
+			}
+		}
+	}
+
+	if (failed) REPORT_ERROR(err);
+
+	for (long g = g0; g < g1; g++)
+	{
+		const long i = g - g0;
+		if (!chunkOk[i]) continue;
+
+		fccDataMg = chunkCC[i];
+		fccWgh0Mg = chunkW0[i];
+		fccWgh1Mg = chunkW1[i];
 
 		if (first)
 		{
@@ -606,6 +651,7 @@ std::vector<Image<RFLOAT>> FrameRecombiner::weightsFromFCC(
 			if (fccWgh0Mg(y,x) == fccWgh0Mg(y,x)) fccWgh0(y,x) += fccWgh0Mg(y,x);
 			if (fccWgh1Mg(y,x) == fccWgh1Mg(y,x)) fccWgh1(y,x) += fccWgh1Mg(y,x);
 		}
+	}
 	}
 
 	Image<RFLOAT> fcc(sh_ref,fc);
@@ -710,6 +756,8 @@ std::vector<Image<RFLOAT>> FrameRecombiner::weightsFromFCC(
 		mdt.setValue(EMDL_POSTPROCESS_BFACTOR, b);
 		mdt.setValue(EMDL_POSTPROCESS_GUINIER_FIT_INTERCEPT, k);
 	}
+
+	if (!write_bfactor_files) return freqWeights;
 
 	mdt.write(outPath + "/bfactors.star");
 

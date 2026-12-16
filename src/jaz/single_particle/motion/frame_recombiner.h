@@ -46,7 +46,11 @@ class FrameRecombiner
 		          std::string outPath, bool debug,
 		          ReferenceMap* reference,
 		          ObservationModel* obsModel,
-		          MicrographHandler* micrographHandler);
+		          MicrographHandler* micrographHandler,
+		          bool compute_weights = true);   // false: output sizes only (no B-factors; no process())
+
+		// write bfactors.star, bfactors.eps and scalefactors.eps when computing the B-factors (default: yes)
+		bool write_bfactor_files;
 		
 		void process_old(const std::vector<MetaDataTable>& mdts, long g_start, long g_end);
 		void process(const std::vector<MetaDataTable>& mdts, long g_start, long g_end);

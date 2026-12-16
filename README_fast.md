@@ -663,6 +663,13 @@ the files in cache (same output).
 | `RELION_POLISH_TIMING=1` | print movie loading times |
 | `RELION_POLISH_META_THREADS=n` | threads that read the per-micrograph motion STAR files at the start (default 32) |
 | `RELION_POLISH_TRAIN_PARALLEL_MICS=0` | parameter training: one micrograph at a time, threads within each fit (old loop) |
+| `RELION_SLURM_ARRAY_STALL_MINUTES=n` | SLURM array tasks: give up waiting for the B-factor micrographs after n minutes without progress (default 60) |
+
+SLURM arrays (*Number of SLURM array tasks* on the Running tab, `--slurm_array`): see
+[GPUs, partition and arrays](#gpus-partition-and-arrays). Polishing is limited by reading the movies, so array tasks
+on several nodes add up (each task has its own node's CPUs and file system bandwidth). The B-factors and the final
+shiny.star are computed from many small per-micrograph files, which are now read with 32 threads
+(`RELION_POLISH_META_THREADS`), in the same order as before.
 
 # Cluster set-up (GUI defaults and SLURM submission)
 
@@ -701,7 +708,7 @@ New fields and template variables:
 |---|---|---|
 | Number of GPUs (if used) | `XXXgpusXXX` | GPUs to request; 0 if the job does not use GPUs with the options chosen (e.g. AutoPick with LoG, *Use GPU acceleration* = No). `#SBATCH` lines with `XXXgpusXXX` are then left out: on our cluster any `--gres=gpu` request, even `gpu:0`, moves a job to the gpu partition. |
 | Queue name `auto` | `XXXqueueXXX` | `RELION_QUEUE_AUTO_GPU` or `RELION_QUEUE_AUTO_CPU` (default gpu, cpu) depending on the GPUs; `RELION_QUEUE_AUTO_GPU_SHORT` / `_CPU_SHORT` (e.g. `gpushort,gpu`) if the wall time is at most `RELION_QUEUE_AUTO_SHORT_TIME`. The wall time is the extra field whose label mentions "time" (or `RELION_QSUB_TIME_EXTRA=<n>`). Jobs that fit the 2-h short partitions usually start much sooner (SLURM estimate for a 1-GPU job: 13:00 in gpushort,gpu against 18:40 in gpu). |
-| Number of SLURM array tasks (Motion correction, CTF estimation, Auto-picking, Particle extraction) | `XXXarrayXXX` (`0-<n-1>`), `XXXarraytasksXXX` | The job runs as n independent array tasks with the resources of the Running tab each (e.g. 4 tasks x 16 MPI processes). Templates without `XXXarrayXXX` get `#SBATCH --array=0-<n-1>` and `#SBATCH --open-mode=append` added after their `#SBATCH` lines; lines with `XXXarrayXXX` are left out for jobs that are not arrays. Motion correction needs the fast GPU version; not for topaz training. |
+| Number of SLURM array tasks (Motion correction, CTF estimation, Auto-picking, Particle extraction, Bayesian polishing) | `XXXarrayXXX` (`0-<n-1>`), `XXXarraytasksXXX` | The job runs as n independent array tasks with the resources of the Running tab each (e.g. 4 tasks x 16 MPI processes). Templates without `XXXarrayXXX` get `#SBATCH --array=0-<n-1>` and `#SBATCH --open-mode=append` added after their `#SBATCH` lines; lines with `XXXarrayXXX` are left out for jobs that are not arrays. Motion correction needs the fast GPU version; topaz training and polishing parameter training run as one job. |
 
 Array tasks (`--slurm_array`, `src/slurm_array.h`): task k of n processes the k-th contiguous part of the
 micrographs that are still to be done (all of them, or with `--only_do_unfinished` those without output files). The
@@ -715,6 +722,20 @@ the job to the pipeline; the other tasks end without RELION_JOB_EXIT_* files. A 
 marker: the template marks the job as failed, and continuing it divides what is missing (`--only_do_unfinished`)
 evenly over the tasks of the new array; the files of the stopped run are removed when the continued job finishes.
 
+Bayesian polishing divides the work differently, because its frame combination needs B-factors from the motion of
+the B-factor micrographs (all micrographs, or those of the first `--B_parts` particles). The first task stores two
+lists: the B-factor micrographs (stage 1: motion and FCCs), and the other micrographs' motion plus the frame
+combination of all micrographs (stage 2). Each list is cut into blocks (at most 8 per process), and every process (MPI
+processes of all tasks) claims blocks with exclusively created files: first its own share, then any block that no one
+has started, from the end of the list. Tasks that start late therefore take fewer micrographs, and no task waits for
+a fixed part that another one has not reached. Before stage 2, every process waits until all stage-1 blocks are
+done (by any task), then computes the B-factors itself; one of them writes bfactors.star. If no stage-1 block
+finishes for `RELION_SLURM_ARRAY_STALL_MINUTES` (default 60), e.g. because a task was stopped, the waiting tasks end
+with an error; continuing the job processes the rest. Tested with fake SLURM variables on 12-36 micrographs: tasks
+started together, staggered or one 90 s late, MPI processes within tasks, `--B_parts`, a killed task followed by
+Continue; the output of 3 tasks with 1 thread each was identical to that of 3 MPI processes (B-factors, shiny.star,
+tracks, image data).
+
 The template (`scripts/relion_slurm.sh`) also handles jobs that SLURM stops: at the wall-time limit or on
 `scancel`, SLURM sends SIGTERM only to the batch script and kills everything 30 s later, so the script runs RELION in
 its own process group and passes the signal on; if the command ends with an error and RELION wrote no
@@ -723,7 +744,15 @@ GUI shows the job as failed instead of running.
 
 Tasks of an array append to the same `run.out` and `run.err` from different nodes; on our file systems, lines
 written by two nodes at the same moment can be lost, so the task that writes the output files also prints one line
-per task (node, movies, time). The progress bar is that of the first task.
+per task (node, movies, time).
+
+Progress bar: every process writes the number of micrographs it has done to `<job>/.slurm_array_<id>/progress.<task>.<rank>`
+(at most every 10 s), and the first process of the lowest-numbered task that is still running shows one bar for all
+tasks: the micrographs done by all of them, the time since the first task started and the predicted total time (from
+the current rate of the running processes, so tasks that have not started yet are not counted until they start).
+When that task has finished its part, the next running task continues the bar; the process that completes the last
+micrograph of the job ends it ("yum!"). (Before, the bar was that of the first task, which often finished long before
+the job when tasks started minutes apart.) Messages of other tasks start on a new line.
 
 Tested through the pipeline (relion_pipeliner, same code as the GUI): motion correction as 3 array tasks (3 L40S
 nodes in gpushort, started together; the last task wrote the output files and the job finished normally), 3D

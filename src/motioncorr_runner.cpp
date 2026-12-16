@@ -538,6 +538,10 @@ void MotioncorrRunner::run()
 {
 	prepareGainReference(true);
 
+	// (the fast version shows its own progress bar)
+	std::string why_not_fast;
+	const bool use_fast = fast_mode && fastSupported(why_not_fast);
+
 	int barstep;
 	if (verb > 0)
 	{
@@ -548,12 +552,10 @@ void MotioncorrRunner::run()
 		else
 			REPORT_ERROR("Bug: by now it should be clear whether to use UCSF MotionCor2 or RELION's own implementation...");
 
-		init_progress_bar(fn_micrographs.size());
+		if (!use_fast) init_progress_bar(fn_micrographs.size());
 		barstep = XMIPP_MAX(1, fn_micrographs.size() / 60);
 	}
 
-	std::string why_not_fast;
-	const bool use_fast = fast_mode && fastSupported(why_not_fast);
 	if (fast_mode && !use_fast && verb > 0)
 		std::cout << " relion_run_motioncorr_fast: using the standard code because " << why_not_fast << std::endl;
 	if (use_fast && fn_micrographs.size() > 0)
@@ -591,7 +593,7 @@ void MotioncorrRunner::run()
 		}
 	}
 
-	if (verb > 0)
+	if (verb > 0 && !use_fast)
 		progress_bar(fn_micrographs.size());
 
 	// SLURM array: the last task to finish writes the output files (and RELION_JOB_EXIT_SUCCESS)

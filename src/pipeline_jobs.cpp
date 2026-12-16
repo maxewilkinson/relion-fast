@@ -128,8 +128,9 @@ static std::string runRecommendations(int job_type)
 		break;
 	case PROC_MOTIONREFINE:
 		r = "Polishing: 6 MPI x 8 threads on a 52-CPU node (240 K3 movies of 40 frames: 166 s). Memory: about 6.5 GB per MPI "
-		    "process for 40-frame K3 movies (6 x 8: 39 GB; request 64G); it grows with the movie size. Parameter training "
-		    "runs as one process: use 1 MPI process and all CPUs as threads.";
+		    "process for 40-frame K3 movies (6 x 8: 39 GB; request 64G); it grows with the movie size. It is limited by "
+		    "reading the movies, so SLURM array tasks (one node each) add up: e.g. 4 tasks for a 10,000-movie data set. "
+		    "Parameter training runs as one process: use 1 MPI process and all CPUs as threads (and 1 array task).";
 		break;
 	default:
 		break;
@@ -749,6 +750,9 @@ int RelionJob::submissionArrayTasks(std::string &error_message)
 	// Topaz training is one process: it runs as a normal job whatever the number of array tasks (set for picking)
 	if (type == PROC_AUTOPICK && joboptions.find("do_topaz") != joboptions.end() && joboptions.find("do_topaz_train") != joboptions.end() &&
 	    joboptions["do_topaz"].getBoolean() && joboptions["do_topaz_train"].getBoolean())
+		return 1;
+	// Polishing parameter training is one process too
+	if (type == PROC_MOTIONREFINE && joboptions.find("do_param_optim") != joboptions.end() && joboptions["do_param_optim"].getBoolean())
 		return 1;
 	return XMIPP_MAX(1, n);
 }
@@ -1420,9 +1424,9 @@ with XXXgpusXXX are then left out of the script. The default can be set through 
 or per job type, e.g. RELION_QSUB_NRGPU_REFINE3D.");
 	}
 
-	// SLURM array: motion correction (relion_run_motioncorr_fast), CTF estimation, auto-picking and particle
-	// extraction split the micrographs over independent array tasks
-	if (type == PROC_MOTIONCORR || type == PROC_CTFFIND || type == PROC_AUTOPICK || type == PROC_EXTRACT)
+	// SLURM array: motion correction (relion_run_motioncorr_fast), CTF estimation, auto-picking, particle
+	// extraction and Bayesian polishing split the micrographs over independent array tasks
+	if (type == PROC_MOTIONCORR || type == PROC_CTFFIND || type == PROC_AUTOPICK || type == PROC_EXTRACT || type == PROC_MOTIONREFINE)
 	{
 		const char *nrarray_text = getJobEnv("QSUB_NRARRAY", type);
 		const int nrarray_val = (nrarray_text != NULL) ? XMIPP_MAX(1, atoi(nrarray_text)) : 1;
@@ -1430,7 +1434,10 @@ or per job type, e.g. RELION_QSUB_NRGPU_REFINE3D.");
 independent SLURM array tasks (typically one per node), each with the resources above (MPI processes, threads, GPUs, memory, \
 wall time). Each task processes its part of the movies or micrographs; the last task to finish writes the output STAR files \
 and logfile.pdf. A task that is stopped (e.g. wall time) makes the job fail; continuing it processes the rest. \
-Motion correction needs the fast GPU version for this; topaz training always runs as one job. #SBATCH --array and \
+Motion correction needs the fast GPU version for this; topaz training always runs as one job. Bayesian polishing: \
+the tasks take blocks of micrographs as they go (tasks that start late take fewer), all tasks first align the micrographs \
+used for the B-factors, and wait for each other before the frame recombination; parameter training always runs as one job. \
+#SBATCH --array and \
 --open-mode=append are added to the SLURM submission script (unless it uses XXXarrayXXX itself). 1 = no array. \
 The default can be set through the environment variable RELION_QSUB_NRARRAY, or per job type, e.g. RELION_QSUB_NRARRAY_EXTRACT.");
 	}
@@ -6545,6 +6552,9 @@ bool RelionJob::getCommandsMotionrefineJob(std::string &outputname, std::vector<
 	// If this is a continue job, then only process unfinished micrographs
 	if (is_continue)
 		command += " --only_do_unfinished ";
+
+	// SLURM array tasks (not for parameter training, which then runs as one job)
+	if (!addSlurmArrayArgument(command, error_message)) return false;
 
 	// Running stuff
 	command += " --j " + joboptions["nr_threads"].getString();

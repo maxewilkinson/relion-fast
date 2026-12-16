@@ -393,16 +393,16 @@ void CtffindRunner::run()
 
 	if (!do_only_join_results)
 	{
-		int barstep;
+		int barstep = XMIPP_MAX(1, fn_micrographs.size() / 60);
 		if (verb > 0)
 		{
             if (is_ctffind4)
                 std::cout << " Estimating CTF parameters using Alexis Rohou's and Niko Grigorieff's CTFFIND4.1 ..." << std::endl;
             else
                 std::cout << " Estimating CTF parameters using Niko Grigorieff's CTFFIND ..." << std::endl;
-			init_progress_bar(fn_micrographs.size());
-			barstep = XMIPP_MAX(1, fn_micrographs.size() / 60);
 		}
+		// (SLURM array: progress of all tasks)
+		slurm_array.initProgressBar(fn_micrographs.size(), verb);
 
 		std::vector<std::string> allmicnames;
 		for (long int imic = 0; imic < fn_micrographs.size(); imic++)
@@ -428,12 +428,11 @@ void CtffindRunner::run()
 				executeCtffind3(imic);
 			}
 
-			if (verb > 0 && imic % barstep == 0)
-				progress_bar(imic);
+			if (imic % barstep == 0 || slurm_array.active)
+				slurm_array.progressBar(imic);
 		}
 
-		if (verb > 0)
-			progress_bar(fn_micrographs.size());
+		slurm_array.progressBar(fn_micrographs.size());
 	}
 
 	// SLURM array: the last task to finish writes the output files

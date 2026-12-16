@@ -31,12 +31,19 @@ int main(int argc, char *argv[])
 		prm.init();
 		
 		MPI_Barrier(MPI_COMM_WORLD);
-		
-		prm.runWithFccUpdate();
-		
-		MPI_Barrier(MPI_COMM_WORLD);
-		
-		prm.runWithRecombination();
+
+		if (prm.slurmArrayActive())
+		{
+			prm.runSlurmArrayMpi();
+		}
+		else
+		{
+			prm.runWithFccUpdate();
+
+			MPI_Barrier(MPI_COMM_WORLD);
+
+			prm.runWithRecombination();
+		}
 	}
 
 	catch (RelionError XE)

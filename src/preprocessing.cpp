@@ -538,13 +538,14 @@ void Preprocessing::runExtractParticles()
 {
 	long int nr_mics = MDmics.numberOfObjects();
 
-	int barstep;
+	int barstep = XMIPP_MAX(1, nr_mics / 60);
 	if (verb > 0)
 	{
 		std::cout << " Extracting particles from " << nr_mics << " micrographs ..." << std::endl;
-		init_progress_bar(nr_mics);
-		barstep = XMIPP_MAX(1, nr_mics / 60);
 	}
+	// (SLURM array: progress of all tasks, counting this task's micrographs)
+	slurm_array.initProgressBar(slurm_array.active ? (long)slurm_array_mics.size() : nr_mics, verb);
+	long int my_count = 0;
 	MetaDataTable MDoutMics;  // during re-extraction we may not always use particles from all mics.
 	FileName fn_mic, fn_olddir = "";
 	long int imic = 0;
@@ -575,8 +576,8 @@ void Preprocessing::runExtractParticles()
 			fn_olddir = fn_dir;
 		}
 
-		if (verb > 0 && imic % barstep == 0)
-			progress_bar(imic);
+		if (!slurm_array.active && imic % barstep == 0)
+			slurm_array.progressBar(imic);
 
 		// SLURM array: only this task's part of the micrographs
 		if (slurm_array.active && !std::binary_search(slurm_array_mics.begin(), slurm_array_mics.end(), imic))
@@ -584,6 +585,8 @@ void Preprocessing::runExtractParticles()
 			imic++;
 			continue;
 		}
+		if (slurm_array.active)
+			slurm_array.progressBar(my_count++);
 
 		TIMING_TIC(TIMING_TOP);
         micIsUsed = extractParticlesFromFieldOfView(fn_mic, imic);
@@ -597,8 +600,7 @@ void Preprocessing::runExtractParticles()
 		imic++;
 	}
 
-	if (verb > 0)
-		progress_bar(fn_coords.size());
+	slurm_array.progressBar(slurm_array.active ? (long)slurm_array_mics.size() : (long)fn_coords.size());
 
 	// SLURM array: the last task to finish joins the STAR files of all micrographs (those without particles have no
 	// STAR file and are skipped)

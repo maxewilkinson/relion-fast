@@ -36,6 +36,7 @@
 #include "motion_param_estimator.h"
 #include "motion_estimator.h"
 #include "frame_recombiner.h"
+#include <src/slurm_array.h>
 
 #include <omp.h>
 
@@ -53,6 +54,14 @@ class MotionRefiner
 		void init();
 		
 		void run();
+
+		// SLURM array (--slurm_array): this process takes blocks of micrographs, first for the motion of the B-factor
+		// micrographs, then (once all of those are done, by any task) for the rest of the motion and the frame
+		// recombination. Returns the number of micrographs processed by this process. rank, nranks: MPI processes of
+		// this task. Afterwards, the task's leader calls finishSlurmArray with the task's total.
+		bool slurmArrayActive() const { return slurm_array.active; }
+		long runSlurmArray(int rank, int nranks);
+		void finishSlurmArray(long nr_done);
 		
 		int getVerbosityLevel();
 		
@@ -88,6 +97,9 @@ class MotionRefiner
 			
 			// Allow continuation of crashed jobs
 			bool only_do_unfinished;
+
+			bool do_slurm_array, recombinerReady;
+			SlurmArray slurm_array;
 			
 			bool estimateParams,
 				 estimateMotion,
@@ -110,6 +122,7 @@ class MotionRefiner
 		
 		// combine all EPS files into one logfile.pdf
 		void combineEPSAndSTARfiles();
+		void initRecombiner(bool compute_weights);
 		
 		// apply changes to micrograph-filenames implied by
 		// movie_path, movie_ending and movie_toReplace/replaceBy

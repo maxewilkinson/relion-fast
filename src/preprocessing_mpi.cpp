@@ -65,14 +65,13 @@ void PreprocessingMpi::runExtractParticles()
 		long int my_count = 0; // (for the progress bar)
 		//std::cerr << " rank= " << node->rank << " my_first_mic= "<<my_first_mic<< " mylastmic= "<< my_last_mic<< " max_mpi_nodes= "<<max_mpi_nodes<<std::endl;
 
-		int barstep;
+		int barstep = XMIPP_MAX(1, my_nr_mics / 60);
 		if (verb > 0)
 		{
 			std::cout << " Extracting particles from the micrographs ..." << std::endl;
-			init_progress_bar(my_nr_mics);
-			barstep = XMIPP_MAX(1, my_nr_mics / 60);
-
 		}
+		// (SLURM array: progress of all tasks and processes)
+		slurm_array.initProgressBar(my_nr_mics, verb, node->rank);
 
 		FileName fn_mic, fn_olddir = "";
 		long int imic = 0;
@@ -105,14 +104,16 @@ void PreprocessingMpi::runExtractParticles()
 					fn_olddir = fn_dir;
 				}
 
-				if (verb > 0 && my_count % barstep == 0)
-					progress_bar(my_count);
+				if (my_count % barstep == 0 || slurm_array.active)
+					slurm_array.progressBar(my_count);
 				my_count++;
 
 				extractParticlesFromFieldOfView(fn_mic, imic);
 			}
 			imic++;
 		}
+		if (slurm_array.active)
+			slurm_array.progressBar(my_nr_mics);
 	}
 
 	// Wait until all nodes have finished to make final star file
@@ -120,8 +121,8 @@ void PreprocessingMpi::runExtractParticles()
 
 	if (node->isLeader())
 	{
-		if (verb > 0)
-			progress_bar(my_nr_mics);
+		if (!slurm_array.active)
+			slurm_array.progressBar(my_nr_mics);
 		// SLURM array: only the last task to finish joins the STAR files
 		if (!slurm_array.active || slurm_array.taskFinished(slurm_array_mics.size(), "micrographs",
 				fn_part_star + (fn_pick_star != "" ? " and " + fn_pick_star : "")))

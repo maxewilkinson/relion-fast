@@ -625,7 +625,7 @@ void MotioncorrRunner::runFast(long int first, long int last, int rank)
 	};
 
 	int barstep = XMIPP_MAX(1, nmics / 60);
-	if (verb > 0) init_progress_bar(nmics);
+	slurm_array.initProgressBar(nmics, verb, rank); // (SLURM array: progress of all tasks and processes)
 	double t_read_total = 0, t_gpu_total = 0, t_wait_total = 0;
 	// per-stage timings (RELION_FAST_VERBOSE=1; adds GPU synchronisations)
 	const char *stage_names[] = {"header", "load+decode", "gain+hotpix", "FFT", "PS", "global", "toReal", "patches", "fit", "noDW sum", "DW", "DW sum", "finish"};
@@ -639,7 +639,7 @@ void MotioncorrRunner::runFast(long int first, long int last, int rank)
 
 	for (long int k = 0; k < nmics; k++)
 	{
-		if (verb > 0 && k % barstep == 0) progress_bar(k);
+		if (k % barstep == 0 || slurm_array.active) slurm_array.progressBar(k);
 		if (pipeline_control_check_abort_job())
 			exit(RELION_EXIT_ABORTED);
 
@@ -1080,7 +1080,7 @@ void MotioncorrRunner::runFast(long int first, long int last, int rank)
 		s.buf = NULL;
 	}
 	engine.releaseMemory();
-	if (verb > 0) progress_bar(nmics);
+	slurm_array.progressBar(nmics);
 	const double t_all = mcNow() - t_start;
 	if (verbose || verb > 0)
 		std::cout << " relion_run_motioncorr_fast rank " << rank << ": " << nmics << " movies in " << t_all << " s (" << t_all / std::max(1L, nmics)

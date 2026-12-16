@@ -78,13 +78,13 @@ void AutoPickerMpi::run()
 	divide_equally(fn_micrographs.size(), node->size, node->rank, my_first_micrograph, my_last_micrograph);
 	my_nr_micrographs = my_last_micrograph - my_first_micrograph + 1;
 
-	int barstep;
+	int barstep = XMIPP_MAX(1, my_nr_micrographs / 60);
 	if (verb > 0)
 	{
 		std::cout << " Autopicking ..." << std::endl;
-		init_progress_bar(my_nr_micrographs);
-		barstep = XMIPP_MAX(1, my_nr_micrographs / 60);
 	}
+	// (SLURM array: progress of all tasks and processes)
+	slurm_array.initProgressBar(my_nr_micrographs, verb, node->rank);
 
 	if (useTopazBatches())
 	{
@@ -99,8 +99,8 @@ void AutoPickerMpi::run()
 		if (pipeline_control_check_abort_job())
 			MPI_Abort(MPI_COMM_WORLD, RELION_EXIT_ABORTED);
 
-		if (verb > 0 && imic % barstep == 0)
-			progress_bar(imic);
+		if ((imic - my_first_micrograph) % barstep == 0 || slurm_array.active)
+			slurm_array.progressBar(imic - my_first_micrograph);
 
 		// Check new-style outputdirectory exists and make it if not!
 		FileName fn_dir = getOutputRootName(fn_micrographs[imic]);
@@ -120,6 +120,5 @@ void AutoPickerMpi::run()
 			autoPickOneMicrograph(fn_micrographs[imic], imic);
 	}
 
-	if (verb > 0)
-		progress_bar(my_nr_micrographs);
+	slurm_array.progressBar(my_nr_micrographs);
 }

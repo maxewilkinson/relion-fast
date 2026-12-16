@@ -49,6 +49,10 @@ public:
 	// For the second, estimate the B factors from the FCC and 
 	// then align and immediately recombine the following micrographs
 	void runWithRecombination();
+
+	// --slurm_array: every MPI process takes blocks of micrographs (see MotionRefiner::runSlurmArray); the leader
+	// reports the task's end (and the last task writes the output)
+	void runSlurmArrayMpi();
 	
 };
 

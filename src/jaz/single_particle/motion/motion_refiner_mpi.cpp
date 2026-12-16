@@ -251,3 +251,15 @@ void MotionRefinerMpi::runWithRecombination()
 		combineEPSAndSTARfiles();
 	}
 }
+
+void MotionRefinerMpi::runSlurmArrayMpi()
+{
+	long n = runSlurmArray(node->rank, node->size);
+	long total = 0;
+	MPI_Reduce(&n, &total, 1, MPI_LONG, MPI_SUM, 0, MPI_COMM_WORLD);
+	MPI_Barrier(MPI_COMM_WORLD);
+	if (node->isLeader())
+		finishSlurmArray(total);
+	else
+		slurm_array.followerDone();
+}
