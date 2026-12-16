@@ -76,6 +76,69 @@ static const char* getJobEnv(const char *base, int job_type)
 	return getenv(global.c_str());
 }
 
+// Measured settings per job type, appended to the help of the MPI, threads and memory fields of the Running tab
+// (from the benchmarks in README_fast.md; one A40/L40S-class GPU; memory = peak resident memory without page cache)
+static std::string runRecommendations(int job_type)
+{
+	std::string r;
+	switch (job_type)
+	{
+	case PROC_MOTIONCORR:
+		r = "Fast GPU motion correction: 1 MPI x 12 threads with 1 GPU per SLURM array task. It is limited by reading the "
+		    "movies (about 1.3 GB/s per node), so more array tasks (nodes) help more than more threads or GPUs per task: "
+		    "K3 TIFF movies take about 1 s each per task; use 4 array tasks for up to about 10,000 movies, more for larger "
+		    "data sets. Memory: 48G per task.";
+		break;
+	case PROC_CTFFIND:
+		r = "CTFFIND: 16 MPI x 1 thread on CPUs, 2 SLURM array tasks for large data sets. Memory: 32G per task.";
+		break;
+	case PROC_AUTOPICK:
+		r = "Topaz picking and template picking: 4 MPI x 1 thread with 1 GPU per SLURM array task, 4 array tasks for large "
+		    "data sets; LoG picking: CPUs only (0 GPUs). Topaz training always runs as one job: 1 MPI process and 1 GPU. "
+		    "Memory: 64G per task.";
+		break;
+	case PROC_EXTRACT:
+		r = "Extraction: 16 MPI processes on CPUs, 4 SLURM array tasks for large data sets. Memory: 64G per task.";
+		break;
+	case PROC_2DCLASS:
+		r = "EM (with or without --maxsig), fast binary: 3 MPI x 6 threads on 1 GPU. 1.93M particles, box 120, K=200, "
+		    "--maxsig 10: 6 min per iteration, peak memory 8 GB. VDAM: 1 MPI x 12 threads on 1 GPU. Memory: 64G is ample "
+		    "for boxes up to about 200.";
+		break;
+	case PROC_INIMODEL:
+		r = "Initial model (VDAM): 1 MPI x 12 threads on 1 GPU. Memory: 64G.";
+		break;
+	case PROC_3DCLASS:
+		r = "With image alignment, fast binary: 3 MPI x 6 threads on 1 GPU (2 x 9 was 15% slower; 5 x 3 ran out of memory on "
+		    "a 48 GB GPU). 1.3M particles, box 72, K=4, healpix order 3: 12 min per iteration, peak memory 7 GB.\n\n"
+		    "Without alignment (--skip_align): the particles are not processed on the GPU, so run it on CPU nodes (Use GPU "
+		    "acceleration = No, 0 GPUs) with K+1 MPI processes (one per class in the maximization step) and the node's CPUs "
+		    "shared between them: 5 x 12 on 52 CPUs, 3 x 8 on 24 CPUs. 136k particles, box 320, K=4, Blush, 4 iterations: "
+		    "118 s with 5 x 12 (23 GB), 274 s with 3 x 8 (17 GB). Memory: about 8 GB per worker process at box 320, K=4, "
+		    "plus 25%; more for more classes per worker or larger boxes (box 400: about twice box 320).";
+		break;
+	case PROC_3DAUTO:
+		r = "Fast binary: 3 MPI x 6 threads on 1 GPU (the 2 worker processes share it). Memory: box 320 with Blush and "
+		    "--pad 2: 22 GB, 36 GB in the final iteration. This grows with the box size cubed (box 400: about twice box 320): "
+		    "64G for boxes up to about 360, 128G above.";
+		break;
+	case PROC_MULTIBODY:
+		r = "3 MPI x 6 threads on 1 GPU, as for 3D auto-refine (not benchmarked separately). Memory: as 3D auto-refine, times "
+		    "the number of bodies for the large arrays.";
+		break;
+	case PROC_MOTIONREFINE:
+		r = "Polishing: 6 MPI x 8 threads on a 52-CPU node (240 K3 movies of 40 frames: 166 s). Memory: about 6.5 GB per MPI "
+		    "process for 40-frame K3 movies (6 x 8: 39 GB; request 64G); it grows with the movie size. Parameter training "
+		    "runs as one process: use 1 MPI process and all CPUs as threads.";
+		break;
+	default:
+		break;
+	}
+	if (r.empty()) return r;
+	return "\n\nMeasured settings for this job type: " + r + " (Peak memory without page cache; the MaxRSS that SLURM reports "
+	       "includes the page cache, so it cannot be used to size jobs.)";
+}
+
 // Wall time in minutes from a SLURM time string (minutes, minutes:seconds, hours:minutes:seconds, days-hours,
 // days-hours:minutes, days-hours:minutes:seconds); -1 if it cannot be parsed
 static long slurmTimeToMinutes(std::string t)
@@ -1232,7 +1295,7 @@ void RelionJob::initialise(int _job_type)
 	const char qsub_nrmpi_val = (qsub_nrmpi_text ? atoi(qsub_nrmpi_text) : DEFAULTNRMPI);
 	if (has_mpi)
 	{
-		joboptions["nr_mpi"] = JobOption("Number of MPI procs:", qsub_nrmpi_val , 1, mpi_max, 1, "Number of MPI nodes to use in parallel. When set to 1, MPI will not be used. The maximum can be set through the environment variable RELION_MPI_MAX. Per-job-type override: RELION_QSUB_NRMPI_<JOBTYPE>.");
+		joboptions["nr_mpi"] = JobOption("Number of MPI procs:", qsub_nrmpi_val , 1, mpi_max, 1, "Number of MPI nodes to use in parallel. When set to 1, MPI will not be used. The maximum can be set through the environment variable RELION_MPI_MAX. Per-job-type override: RELION_QSUB_NRMPI_<JOBTYPE>." + runRecommendations(type));
 	}
 
 	// Per-job-type overrides: RELION_QSUB_NRTHREADS_MOTIONCORR, etc.
@@ -1243,7 +1306,7 @@ void RelionJob::initialise(int _job_type)
 	if (has_thread)
 	{
 		joboptions["nr_threads"] = JobOption("Number of threads:", qsub_nrthreads_val, 1, thread_max, 1, "Number of shared-memory (POSIX) threads to use in parallel. \
-When set to 1, no multi-threading will be used. The maximum can be set through the environment variable RELION_THREAD_MAX. Per-job-type override: RELION_QSUB_NRTHREADS_<JOBTYPE>.");
+When set to 1, no multi-threading will be used. The maximum can be set through the environment variable RELION_THREAD_MAX. Per-job-type override: RELION_QSUB_NRTHREADS_<JOBTYPE>." + runRecommendations(type));
 	}
 
 	const char * use_queue_input = getJobEnv("QUEUE_USE", type);
@@ -1305,6 +1368,10 @@ Note that the person who installed RELION should have made a custom script for y
 			{
 				txt=std::string(extra_help);
 			}
+			// a memory field (its label mentions memory): add the measured settings for this job type
+			std::string label_lc(extra_text);
+			for (size_t k = 0; k < label_lc.size(); k++) label_lc[k] = tolower(label_lc[k]);
+			if (label_lc.find("mem") != std::string::npos) txt += runRecommendations(type);
 			joboptions[std::string("qsub_extra")+i_str] = JobOption(std::string(extra_text), std::string(extra_default), txt.c_str());
 		}
 	}
