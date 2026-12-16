@@ -177,9 +177,13 @@ int readTIFF(TIFF* ftiff, long int img_select, bool readdata=false, bool isStack
 		if (img_select == -1) img_select = 0; // img_select starts from 0
 
 		size_t haveread_n = 0;
+		// Unpacked data is converted row by row straight into its place in the Y-flipped image (see below), which
+		// saves a pass over the image; 4-bit packed data is converted contiguously and flipped afterwards
+		const bool flip_while_reading = !packed_4bit;
 		for (int i = 0; i < _nDim; i++)
 		{
 			TIFFSetDirectory(ftiff, img_select);
+			const size_t frame_start = haveread_n;
 
 			// Make sure image property is consistent for all frames
 			uint32_t cur_width, cur_length;
@@ -200,14 +204,49 @@ int readTIFF(TIFF* ftiff, long int img_select, bool readdata=false, bool isStack
 
 			tsize_t stripSize = TIFFStripSize(ftiff);
 			tstrip_t numberOfStrips = TIFFNumberOfStrips(ftiff);
-			tdata_t buf = _TIFFmalloc(stripSize);
+			// (16 bytes more for the fast LZW decoder)
+			tdata_t buf = _TIFFmalloc(stripSize + 16);
 #ifdef DEBUG_TIFF
 			size_t readsize_n = stripSize * 8 / bitsPerSample;
 			std::cout << "TIFF stripSize=" << stripSize << " numberOfStrips=" << numberOfStrips << " readsize_n=" << readsize_n << std::endl;
 #endif
+			// LZW strips without predictor are decoded from their raw bytes by tiffLzwDecodeFast (identical bytes,
+			// about 7 times faster than libtiff 4.0); anything else, and any strip it declines, by libtiff.
+			// RELION_FAST_TIFF=0: always libtiff.
+			static const bool fast_tiff_on = (getenv("RELION_FAST_TIFF") == NULL || atoi(getenv("RELION_FAST_TIFF")) != 0);
+			uint16_t compression = COMPRESSION_NONE, predictor = PREDICTOR_NONE, fillOrder = FILLORDER_MSB2LSB, planar = PLANARCONFIG_CONTIG, spp = 1;
+			uint32_t rowsPerStrip = length;
+			TIFFGetFieldDefaulted(ftiff, TIFFTAG_COMPRESSION, &compression);
+			TIFFGetFieldDefaulted(ftiff, TIFFTAG_FILLORDER, &fillOrder);
+			TIFFGetFieldDefaulted(ftiff, TIFFTAG_PLANARCONFIG, &planar);
+			TIFFGetFieldDefaulted(ftiff, TIFFTAG_SAMPLESPERPIXEL, &spp);
+			TIFFGetFieldDefaulted(ftiff, TIFFTAG_ROWSPERSTRIP, &rowsPerStrip);
+			if (compression == COMPRESSION_LZW) TIFFGetFieldDefaulted(ftiff, TIFFTAG_PREDICTOR, &predictor);
+			// (libtiff swaps the bytes of 16- and 32-bit samples of files in the other byte order after decoding)
+			const bool fast_lzw = fast_tiff_on && compression == COMPRESSION_LZW && predictor == PREDICTOR_NONE &&
+			                      fillOrder == FILLORDER_MSB2LSB && planar == PLANARCONFIG_CONTIG && spp == 1 &&
+			                      !TIFFIsTiled(ftiff) && rowsPerStrip > 0 && (bitsPerSample == 8 || !TIFFIsByteSwapped(ftiff));
+			std::vector<unsigned char> rawStrip;
 			for (tstrip_t strip = 0; strip < numberOfStrips; strip++)
 			{
-				tsize_t actually_read = TIFFReadEncodedStrip(ftiff, strip, buf, stripSize);
+				tsize_t actually_read = -1;
+				if (fast_lzw)
+				{
+					const uint32_t row0 = (uint32_t)strip * rowsPerStrip;
+					const tsize_t expected = (row0 < length) ? TIFFVStripSize(ftiff, std::min(rowsPerStrip, length - row0)) : 0;
+					uint64_t *byteCounts = NULL;
+					if (expected > 0 && expected <= stripSize && TIFFGetField(ftiff, TIFFTAG_STRIPBYTECOUNTS, &byteCounts) == 1 &&
+					    byteCounts != NULL && byteCounts[strip] > 0)
+					{
+						const size_t nraw = byteCounts[strip];
+						if (rawStrip.size() < nraw + 8) rawStrip.resize(nraw + 8);
+						if (TIFFReadRawStrip(ftiff, strip, rawStrip.data(), nraw) == (tsize_t)nraw &&
+						    tiffLzwDecodeFast(rawStrip.data(), nraw, (unsigned char*)buf, expected) == (long)expected)
+							actually_read = expected;
+					}
+				}
+				if (actually_read == -1)
+					actually_read = TIFFReadEncodedStrip(ftiff, strip, buf, stripSize);
 				if (actually_read == -1)
 					REPORT_ERROR((std::string)"Failed to read an image data from " + name);
 				tsize_t actually_read_n = actually_read * 8 / bitsPerSample;
@@ -216,7 +255,25 @@ int readTIFF(TIFF* ftiff, long int img_select, bool readdata=false, bool isStack
 #endif
 				if (packed_4bit)
 					actually_read_n *= 2; // convert physical size to logical size
-				castPage2T((char*)buf, MULTIDIM_ARRAY(data) + haveread_n, datatype, actually_read_n);
+				if (flip_while_reading)
+				{
+					const size_t bytes_per_element = bitsPerSample / 8;
+					char *src = (char*)buf;
+					size_t e = haveread_n - frame_start, left = actually_read_n;
+					while (left > 0)
+					{
+						const size_t y = e / _xDim, x = e % _xDim;
+						if (y >= (size_t)_yDim)
+							REPORT_ERROR((std::string)"More image data than the image size in " + name);
+						const size_t m = std::min(left, (size_t)_xDim - x);
+						castPage2T(src, MULTIDIM_ARRAY(data) + frame_start + (_yDim - 1 - y) * _xDim + x, datatype, m);
+						src += m * bytes_per_element;
+						e += m;
+						left -= m;
+					}
+				}
+				else
+					castPage2T((char*)buf, MULTIDIM_ARRAY(data) + haveread_n, datatype, actually_read_n);
 				haveread_n += actually_read_n;
 			}
 
@@ -240,22 +297,16 @@ int readTIFF(TIFF* ftiff, long int img_select, bool readdata=false, bool isStack
 		   We follow this.
 		*/
 
-		T tmp;
 		const int ylim = _yDim / 2, z = 0;
-		for (int n = 0; n < _nDim; n++)
-			{
+		for (int n = 0; n < _nDim && !flip_while_reading; n++)
+		{
 			for (int y1 = 0; y1 < ylim; y1++)
 			{
 				const int y2 = _yDim - 1 - y1;
-				for (int x = 0; x < _xDim; x++)
-				{
-					 // TODO: memcpy or pointer arithmetic is probably faster
-					tmp = DIRECT_NZYX_ELEM(data, n, z, y1, x);
-					DIRECT_NZYX_ELEM(data, n, z, y1, x) = DIRECT_NZYX_ELEM(data, n, z, y2, x);
-					DIRECT_NZYX_ELEM(data, n, z, y2, x) = tmp;
-				}
+				T *row1 = &DIRECT_NZYX_ELEM(data, n, z, y1, 0);
+				std::swap_ranges(row1, row1 + _xDim, &DIRECT_NZYX_ELEM(data, n, z, y2, 0));
 			}
-		} 
+		}
 	}
 
 	return 0;

@@ -628,6 +628,25 @@ uses `--topaz_workers` threads (identical preprocessed micrographs).
 The remaining epoch time is Topaz's training loop (1000 minibatches of 256 regions); the test AUPRC of the trained
 models was the same within the run-to-run spread (the train/test split is random in every RELION run).
 
+# TIFF movies: faster LZW decoding (all programs)
+
+RELION reads TIFF images with the system's libtiff; libtiff 4.0 (RHEL 8) decodes LZW at about 330 MB/s per core, so a
+K3 movie (40 frames of 5760 x 4092, 8-bit LZW, 160 MB) took 2.9 s of decoding. LZW strips without predictor are now
+decoded by RELION itself (`src/tiff_lzw_fast.h`) from their raw bytes: same bytes, about 7 times faster (each
+dictionary entry points at earlier output instead of a chain of prefixes). Everything else (other compressions,
+predictors, fill order, files in the other byte order with 16- or 32-bit samples, old-style LZW, damaged data) is
+decoded by libtiff as before, strip by strip. The rows are also converted straight into their Y-flipped place
+instead of flipping the image afterwards. `RELION_FAST_TIFF=0` uses libtiff for everything.
+
+One K3 movie, all frames through `Image::readTiffInMemory` (as fast motion correction and polishing read them): 1
+thread 3.52 -> 0.99 s, 8 threads 0.59 -> 0.24 s. Fast motion correction on one H200 (96 movies from the page cache):
+0.52 -> 0.33 s per movie (the GPU and writing now set the pace). Polishing, 12 micrographs, 16 threads: movie
+reading 0.55 -> 0.33 s, wall time 25.6 -> 20.5 s; 1 thread: 57.6 -> 36.8 s for 4 micrographs. Checked identical:
+the decoded images of 19 test files (none/LZW/deflate, predictors 1/2, 8/16/32-bit, both byte orders, 1/3/all rows
+per strip, odd heights, the 4-bit packed K3 size, random and run-length data) and 7 movies of two data sets; the
+outputs of fast motion correction (96 movies), and of polishing and standard motion correction with 1 thread (with
+more threads they differ from run to run in RELION 5.0.1 too); damaged files give the same errors as before.
+
 # Bayesian polishing (relion_motion_refine)
 
 Changes to the standard program. With `--j 1` the output files are identical to RELION 5.0.1 (8 MRC and 6 STAR

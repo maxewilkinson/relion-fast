@@ -64,6 +64,7 @@
 #include "src/metadata_table.h"
 #include "src/fftw.h"
 #include "src/float16.h"
+#include "src/tiff_lzw_fast.h"
 
 /// @defgroup Images Images
 //@{
