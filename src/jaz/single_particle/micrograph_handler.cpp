@@ -101,9 +101,35 @@ std::vector<MetaDataTable> MicrographHandler::cullMissingMovies(
 
 	const int mc = mdts.size();
 
+	// many small files on network file systems: read with several threads (RELION_POLISH_META_THREADS, default 32)
+	std::vector<char> present(mc, 0);
+	{
+		const char *env = getenv("RELION_POLISH_META_THREADS");
+		const int nt = std::max(1, (env != NULL) ? atoi(env) : 32);
+		bool failed = false;
+		std::string err;
+		#pragma omp parallel for num_threads(nt) schedule(dynamic, 4)
+		for (int m = 0; m < mc; m++)
+		{
+			try
+			{
+				present[m] = isMoviePresent(mdts[m], false) ? 1 : 0;
+			}
+			catch (RelionError &e)   // e.g. an unreadable metadata STAR file
+			{
+				#pragma omp critical(cull_missing_movies_error)
+				{
+					if (!failed) err = e.msg;
+					failed = true;
+				}
+			}
+		}
+		if (failed) REPORT_ERROR(err);
+	}
+
 	for (int m = 0; m < mc; m++)
 	{
-		if (isMoviePresent(mdts[m], false))
+		if (present[m])
 		{
 			good.push_back(mdts[m]);
 		}
@@ -146,9 +172,10 @@ void MicrographHandler::findLowestFrameCount(
 	int fcmin = std::numeric_limits<int>::max();
 	const int mc = mdts.size();
 
+	const std::vector<int> fcs = determineFrameCounts(mdts);
 	for (int m = 0; m < mc; m++)
 	{
-		int fcm = determineFrameCount(mdts[m]);
+		int fcm = fcs[m];
 
 		if (fcm < fcmin)
 		{
@@ -186,9 +213,10 @@ std::vector<MetaDataTable> MicrographHandler::findLongEnoughMovies(
 
 	const int mc = mdts.size();
 
+	const std::vector<int> fcs = determineFrameCounts(mdts);
 	for (int m = 0; m < mc; m++)
 	{
-		int fcm = determineFrameCount(mdts[m]);
+		int fcm = fcs[m];
 
 		if (fcm < fc)
 		{
@@ -657,6 +685,41 @@ Micrograph MicrographHandler::loadMicrographMetadata(
 		bool die_on_error)
 {
 	return Micrograph(getMicrographMetadataFilename(mdt, die_on_error));
+}
+
+std::vector<int> MicrographHandler::determineFrameCounts(const std::vector<MetaDataTable> &mdts)
+{
+	const int mc = mdts.size();
+	std::vector<int> fcs(mc, -1);
+	const char *env = getenv("RELION_POLISH_META_THREADS");
+	const int nt = std::max(1, (env != NULL) ? atoi(env) : 32);
+	bool failed = false;
+	std::string err;
+
+	#pragma omp parallel for num_threads(nt) schedule(dynamic, 4)
+	for (int m = 0; m < mc; m++)
+	{
+		bool skip;
+		#pragma omp atomic read
+		skip = failed;
+		if (skip) continue;
+		try
+		{
+			fcs[m] = determineFrameCount(mdts[m]);
+		}
+		catch (RelionError &e)
+		{
+			#pragma omp critical(determine_frame_counts_error)
+			{
+				if (!failed) err = e.msg;
+				#pragma omp atomic write
+				failed = true;
+			}
+		}
+	}
+
+	if (failed) REPORT_ERROR(err);
+	return fcs;
 }
 
 // TODO: TAKANORI: This needs to handle changes in EER grouping

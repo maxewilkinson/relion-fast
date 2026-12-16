@@ -640,12 +640,18 @@ motion is first estimated on every micrograph to fit the B-factors and every mov
 combine the frames. With `--B_parts <n>` (*Additional arguments*), only the micrographs that hold the first *n*
 particles are loaded twice; e.g. `--B_parts 10000` gives B-factors from 10000 particles and saves about 20 %.
 
+Start-up: before any work, polishing (and parameter training) checked every micrograph's motion STAR file and movie
+twice, one file at a time. On a network file system with slow small-file reads this took 11 min 40 s for a
+13,671-micrograph data set (about 20 files/s; once per MPI process). These checks now use 32 threads: 11 s with
+the files in cache (same output).
+
 | environment variable | effect |
 |---|---|
 | `RELION_POLISH_PREFETCH=0` | do not read the next movie in the background |
 | `RELION_POLISH_REUSE_FRAMES=0` | load the frames again for frame combination |
 | `RELION_POLISH_RECOMBINE_PER_FRAME=1` | old frame combination (one frame at a time; less memory, much slower) |
 | `RELION_POLISH_TIMING=1` | print movie loading times |
+| `RELION_POLISH_META_THREADS=n` | threads that read the per-micrograph motion STAR files at the start (default 32) |
 
 # Cluster set-up (GUI defaults and SLURM submission)
 

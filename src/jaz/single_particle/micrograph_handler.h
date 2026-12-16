@@ -147,6 +147,10 @@ class MicrographHandler
 			const std::vector<MetaDataTable>& mdts, bool verb,
 			int& fc, double& dosePerFrame, std::string& metaFn);
 
+	// determineFrameCount of every movie, read with several threads (many small files on network file systems;
+	// RELION_POLISH_META_THREADS, default 32)
+	std::vector<int> determineFrameCounts(const std::vector<MetaDataTable> &mdts);
+
 	int determineFrameCount(
 			const MetaDataTable& mdt);
 
