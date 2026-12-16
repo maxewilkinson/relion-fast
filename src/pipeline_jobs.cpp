@@ -6433,6 +6433,13 @@ bool RelionJob::getCommandsMotionrefineJob(std::string &outputname, std::vector<
 		return false;
 	}
 
+	// (relion_motion_refine_mpi stops with "Parameter estimation is not supported in MPI mode" once the job runs)
+	if (joboptions["do_param_optim"].getBoolean() && joboptions["nr_mpi"].getNumber(error_message) > 1)
+	{
+		error_message = "ERROR: parameter training runs as one process: set the number of MPI procs (Running tab) to 1 and use threads instead.";
+		return false;
+	}
+
 	if ((joboptions["eval_frac"].getNumber(error_message) <= 0.1 || joboptions["eval_frac"].getNumber(error_message) > 0.9 )
 			&& !joboptions["eval_frac"].isSchedulerVariable() )
 	{
