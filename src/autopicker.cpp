@@ -2901,15 +2901,47 @@ void AutoPicker::trainTopaz()
 	fh_pick_list_train << "image_name" << '\t' << "x_coord" << '\t' << "y_coord" << std::endl;
 	fh_pick_list_test  << "image_name" << '\t' << "x_coord" << '\t' << "y_coord" << std::endl;
 
+	// Read the picks and preprocess the micrographs (RELION code, analogous to --afine preprocess in topaz) with the
+	// job's CPUs, one micrograph per thread (topaz_workers threads; the training job requests that many CPUs). This
+	// was done one micrograph at a time, and the pick files were read twice.
+	const int nm = MDtrain.numberOfObjects();
+	std::vector<MetaDataTable> MDpicks(nm);
+	{
+		std::vector<FileName> fn_in(nm), fn_pick(nm);
+		for (int imic = 0; imic < nm; imic++)
+		{
+			MDtrain.getValue(EMDL_MICROGRAPH_NAME, fn_in[imic], imic);
+			MDtrain.getValue(EMDL_MICROGRAPH_COORDINATES, fn_pick[imic], imic);
+		}
+		bool failed = false;
+		std::string err;
+		#pragma omp parallel for num_threads(std::max(1, topaz_workers)) schedule(dynamic)
+		for (int imic = 0; imic < nm; imic++)
+		{
+			try
+			{
+				MDpicks[imic].read(fn_pick[imic]);
+				FileName fn_out;
+				fn_out.compose(fn_odir + "proc/mic", imic, "mrc");
+				preprocessMicrographTopaz(fn_in[imic], fn_out, topaz_downscale);
+			}
+			catch (RelionError &e)
+			{
+				#pragma omp critical(topaz_train_preprocess_error)
+				{
+					if (!failed) err = e.msg;
+					failed = true;
+				}
+			}
+		}
+		if (failed) REPORT_ERROR(err);
+	}
+
 	long int total_nr_pick = 0;
 	std::vector<int> nr_picks;
-	FOR_ALL_OBJECTS_IN_METADATA_TABLE(MDtrain)
+	for (int imic = 0; imic < nm; imic++)
 	{
-		FileName fn_pick;
-		MDtrain.getValue(EMDL_MICROGRAPH_COORDINATES, fn_pick);
-		MetaDataTable MDpick;
-		MDpick.read(fn_pick);
-		int nr_pick = MDpick.numberOfObjects();
+		int nr_pick = MDpicks[imic].numberOfObjects();
 		total_nr_pick+= nr_pick;
 		nr_picks.push_back(nr_pick);
 	}
@@ -2919,17 +2951,11 @@ void AutoPicker::trainTopaz()
 	for (int imic = 0; imic < MDtrain.numberOfObjects(); imic++)
 	{
 
-		FileName fn_mic, fn_pick;
-		MDtrain.getValue(EMDL_MICROGRAPH_NAME, fn_mic, imic);
-		MDtrain.getValue(EMDL_MICROGRAPH_COORDINATES, fn_pick, imic);
+		MetaDataTable &MDpick = MDpicks[imic];   // (read above)
 
-		MetaDataTable MDpick;
-		MDpick.read(fn_pick);
-
-		// Use RELION code to preprocess the micrograph, analogous to --afine preprocess option in topaz
+		// The micrograph was preprocessed above with RELION code, analogous to the --afine preprocess option in topaz
 		FileName fn_local_mic_proc;
 		fn_local_mic_proc.compose(fn_odir + "proc/mic", imic, "mrc");
-		preprocessMicrographTopaz(fn_mic, fn_local_mic_proc, topaz_downscale);
 		FileName abspath = realpath(fn_local_mic_proc, true); // true means allow non-existing path
 
 		// start with filling the training set
