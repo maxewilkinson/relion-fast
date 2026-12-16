@@ -246,6 +246,11 @@ CPU or GPU (20,000 particles on local disk, K=4, Blush, 5 iterations, 18 CPUs an
 | no `--gpu`, but a GPU visible (Blush still uses it) | 114 s | 21-23 s |
 | `relion_refine_mpi --gpu`, 3 x 6 | | 156-160 s |
 
+With all 136,614 particles (same node, local disk, 4 iterations): 286 s without GPU (expectation 50-56 s and
+maximization 27 s in iterations 3-4, peak memory 15.7 GB) and 218 s with `--gpu` (expectation the same,
+maximization 9-10 s, 12.1 GB). With many particles the expectation step dominates, which runs on the CPU in both
+cases: more CPUs help more than a GPU (52 CPUs, 5 x 12: 118 s; see the table above).
+
 On the CPU, Blush takes 11-16 s per class and iteration at box 320 on 18-6 cores (mostly the network itself, which
 cannot be made faster without changing its results), and the split into MPI processes and threads hardly matters. RELION runs Blush on
 every GPU it can see (`--gpu -1` is passed when *Use GPU acceleration* is No), so on a GPU node it uses the GPU
