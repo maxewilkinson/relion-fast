@@ -214,6 +214,32 @@ Benchmarks (box 320, 0.963 A/pixel, K=4, `--skip_align`, Blush, `--pad 2`):
 | 20,000 particles on local SSD, 3 MPI x 6 threads (18 CPUs), Blush on an A40 | 156-160 s per iteration | 20-23 s per iteration |
 | 136,614 particles on /data1, 3 MPI x 8 threads on a 24-CPU node, Blush on the CPU, 4 iterations | 1415 s, 38 GB | 274 s, 17 GB |
 
+## Blush in 3D auto-refine
+
+With `relion_refine_fast`, refinement Blush also goes through `relion_blush_fast.py`. RELION's Blush computes the
+unfiltered and the filtered reconstruction of each half map on the whole padded box (640^3 at box 320), with
+single-threaded float64 FFTs, while holding the GPU lock, so the two half maps queue for each other (about 25 s
+each at box 320). The fast version computes them from the data within the current resolution, with multithreaded
+FFTs, before taking the GPU lock. The model and the rest of the maths are the same:
+
+* the reconstructions are equal to RELION's Blush within 1e-9 (relative; last-bit FFT rounding);
+* the Blush output maps are equal within 1.5e-6 (FFT round-off passed through the network; RELION's own Blush is
+  bit-reproducible);
+* a 2,000-particle auto-refine (box 320, 3 MPI x 6 threads, one A40, same seed) followed the same path up to
+  iteration 8 (half-map correlation 1.000000, same resolution), and differed by 0.999995 at iteration 10.
+
+Timings and memory (box 320, padding 2, 2,000 particles, 3 MPI x 6 threads, A40):
+
+| | RELION's Blush | relion_blush_fast.py |
+|---|---|---|
+| maximization step per iteration (both half maps) | 77-80 s | 14-15 s |
+| complete auto-refine (12 iterations) | 914 s | 247 s |
+| reconstructions of one Blush call, early / final iteration | 26 s / 27 s | 1.3 s / 9.6 s |
+| peak memory of one Blush process (final iteration) | 19.9 GB | 11.2 GB |
+
+The two half maps run Blush at the same time in two MPI processes, so count the Blush memory twice when you set the
+job's memory (box 400: about x2). `RELION_FAST_BLUSH_REFINE=0` runs RELION's Blush for refinement.
+
 
 ## Fallbacks (iterations that use the standard code)
 
@@ -249,7 +275,8 @@ are now kept below 1.5 GB (`RELION_FAST_SUBSET_SHIFTED_MB`).
 | `RELION_FAST_READ_THREADS` | max(16, threads) | threads reading the images of a batch (CPU expectation step) |
 | `RELION_FAST_FFTW_THREADS` | 1 | 0 = single-threaded FFTW for reference maps and reconstructions (as in RELION) |
 | `RELION_FAST_MAP_THREADS` | 1 | 0 = single-threaded loops when making the reference maps on the CPU |
-| `RELION_FAST_BLUSH` | 1 | 0 = run RELION's own Blush (`relion_blush`) for classification |
+| `RELION_FAST_BLUSH` | 1 | 0 = run RELION's own Blush (`relion_blush`) |
+| `RELION_FAST_BLUSH_REFINE` | 1 | 0 = run RELION's own Blush for refinement (half maps) only |
 | `RELION_FAST_BLUSH_THREADS` | node's threads / followers | CPU threads of Blush (when it runs without a GPU) |
 | `RELION_FAST_BLUSH_PERSIST` | 1 | 0 = start `relion_python_blush` for every class (as RELION does) instead of once (CPU expectation step only) |
 | `RELION_FAST_FOLLOWER_THREADS` | 1 | 0 = MPI followers use `--j` threads in the CPU expectation step (not the leader's too) |

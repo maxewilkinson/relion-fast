@@ -28,8 +28,9 @@ if [ ! -x "$python_executable" ]; then
     fi
 fi
 
-# relion_refine_fast sets RELION_FAST_BLUSH_MODE=1: faster Blush for 3D classification (relion_blush_fast.py next to
-# this script: same model and maths, faster input preparation). RELION_FAST_BLUSH=0 runs relion_blush as it is.
+# relion_refine_fast sets RELION_FAST_BLUSH_MODE=1: faster Blush for 3D classification and refinement
+# (relion_blush_fast.py next to this script: same model and maths, faster input preparation). RELION_FAST_BLUSH=0 runs
+# relion_blush as it is.
 entry="from relion_blush import main; exit(main())"
 script_dir=$(dirname "$(readlink -f "$0")")
 if [ "${RELION_FAST_BLUSH_MODE:-0}" = "1" ] && [ "${RELION_FAST_BLUSH:-1}" != "0" ] && [ -f "$script_dir/relion_blush_fast.py" ]; then
