@@ -30,13 +30,16 @@ class LBFGS
 {
 	public:
 
+		// serialize: one optimisation at a time in the whole program (some objective functions are not
+		// thread-safe); false only for callers whose objective function is private to the call
 		static std::vector<double> optimize(
 				const std::vector<double>& initial,
 				const DifferentiableOptimization& opt,
 				int verbosity = 0,
 				int max_iters = 0,
 				double epsilon = 1e-5,
-				double xtol = 1e-4);
+				double xtol = 1e-4,
+				bool serialize = true);
 
 		static std::vector<double> optimize(
 				const std::vector<double>& initial,

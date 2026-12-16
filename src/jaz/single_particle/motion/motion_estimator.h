@@ -35,6 +35,10 @@ class MotionEstimator
 {
     public:
 
+        // read the movie of this micrograph in the background (the next prepMicrograph is faster)
+        void prefetchMovie(const MetaDataTable& mdt) const;
+
+
         MotionEstimator();
 
 
@@ -70,7 +74,7 @@ class MotionEstimator
             const std::vector<std::vector<gravis::d2Vector>>& inTracks,
             double sig_vel_px, double sig_acc_px, double sig_div_px,
             const std::vector<gravis::d2Vector>& positions,
-            const std::vector<gravis::d2Vector>& globComp) const;
+            const std::vector<gravis::d2Vector>& globComp, int threads = -1) const;   // threads < 0: nr_omp_threads
 
         // syntactic sugar for float-valued CCs
         std::vector<std::vector<gravis::d2Vector>> optimize(
@@ -78,7 +82,7 @@ class MotionEstimator
             const std::vector<std::vector<gravis::d2Vector>>& inTracks,
             double sig_vel_px, double sig_acc_px, double sig_div_px,
             const std::vector<gravis::d2Vector>& positions,
-            const std::vector<gravis::d2Vector>& globComp) const;
+            const std::vector<gravis::d2Vector>& globComp, int threads = -1) const;   // threads < 0: nr_omp_threads
 
 	std::vector<Image<RFLOAT>> computeDamageWeights(int opticsGroup);
 		

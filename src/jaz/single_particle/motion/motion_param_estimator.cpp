@@ -404,6 +404,49 @@ void MotionParamEstimator::evaluateParams(
 
     const int gc = mdts.size();
 
+    // Several threads: fit several micrographs at the same time, one thread each (the fits are independent, and a
+    // micrograph has too few particles to keep many threads busy inside one fit). The sums are added in the same
+    // order as below, so the result equals that of the loop below with 1 thread (with more threads, the loop below
+    // differs from that in the last digits). RELION_POLISH_TRAIN_PARALLEL_MICS=0: loop below.
+    const char *par_env = getenv("RELION_POLISH_TRAIN_PARALLEL_MICS");
+    const bool par_mics = nr_omp_threads > 1 && !debug && !(par_env != NULL && atoi(par_env) == 0);
+    if (par_mics)
+    {
+        std::vector<d3Vector> tsc_g((size_t)gc * paramCount, d3Vector(0.0, 0.0, 0.0));
+
+        RCTIC(paramTimer,timeOpt);
+        #pragma omp parallel for num_threads(nr_omp_threads) schedule(dynamic)
+        for (long g = 0; g < gc; g++)
+        {
+            if (mdts[g].numberOfObjects() < 2) continue;
+
+            for (int i = 0; i < paramCount; i++)
+            {
+                std::vector<std::vector<gravis::d2Vector>> tracks =
+                    motionEstimator->optimize(
+                        alignmentSet.CCs[g],
+                        alignmentSet.initialTracks[g],
+                        sig_v_vals_px[i], sig_a_vals_px[i], sig_d_vals_px[i],
+                        alignmentSet.positions[g], alignmentSet.globComp[g], 1);
+
+                tsc_g[(size_t)g * paramCount + i] = alignmentSet.updateTsc(tracks, g, 1);
+            }
+        }
+        RCTOC(paramTimer,timeOpt);
+
+        for (long g = 0; g < gc; g++)
+        {
+            const int pc = mdts[g].numberOfObjects();
+            if (pc < 2) continue;
+            pctot += pc;
+
+            for (int i = 0; i < paramCount; i++)
+            {
+                tscsAs[i] += tsc_g[(size_t)g * paramCount + i];
+            }
+        }
+    }
+    else
     for (long g = 0; g < gc; g++)
     {
         const int pc = mdts[g].numberOfObjects();
@@ -524,6 +567,14 @@ void MotionParamEstimator::prepAlignment()
 
         std::vector<std::vector<Image<Complex>>> movie;
         std::vector<std::vector<Image<RFLOAT>>> movieCC;
+
+        // read the next movie in the background
+        for (long g2 = g + 1; g2 < gc; g2++)
+        {
+            if (mdts[g2].numberOfObjects() < 2) continue;
+            motionEstimator->prefetchMovie(mdts[g2]);
+            break;
+        }
 
         try
         {

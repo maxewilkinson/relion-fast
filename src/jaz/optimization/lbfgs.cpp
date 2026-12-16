@@ -25,7 +25,7 @@ std::vector<double> LBFGS::optimize(
 		const std::vector<double> &initial,
 		const DifferentiableOptimization &opt,
 		int verbosity, int max_iters,
-		double epsilon, double xtol)
+		double epsilon, double xtol, bool serialize)
 {
 	const int N = initial.size();
 
@@ -56,9 +56,16 @@ std::vector<double> LBFGS::optimize(
 	param.epsilon = epsilon;
 	param.xtol = xtol;
 
-	#pragma omp critical(LBGFS)
+	if (serialize)
 	{
-		ret = lbfgs(N, m_x, &fx, evaluate, progress, &adapter, &param);
+		#pragma omp critical(LBGFS)
+		{
+			ret = lbfgs(N, m_x, &fx, evaluate, progress, &adapter, &param);
+		}
+	}
+	else
+	{
+		ret = lbfgs(N, m_x, &fx, evaluate, progress, &adapter, &param);   // liblbfgs itself is reentrant
 	}
 
 	if (verbosity > 1)

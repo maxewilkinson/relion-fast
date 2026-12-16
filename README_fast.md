@@ -640,6 +640,16 @@ motion is first estimated on every micrograph to fit the B-factors and every mov
 combine the frames. With `--B_parts <n>` (*Additional arguments*), only the micrographs that hold the first *n*
 particles are loaded twice; e.g. `--B_parts 10000` gives B-factors from 10000 particles and saves about 20 %.
 
+Parameter training (`--params3` / `--params2`): after loading the training movies, a Nelder-Mead search fits the
+motion of every training micrograph again for each parameter set. Two things made this slow: a micrograph has too
+few particles to keep many threads busy within one fit (most of the time was spent waiting at OpenMP barriers),
+and a program-wide lock around every L-BFGS run (`LBFGS::optimize`) let only one fit run at a time. Training now
+fits several micrographs at the same time, one thread each, without that lock (the motion fit's objective function
+belongs to the call; other callers keep the lock), and reads the next training movie in the background. On 59
+micrographs (601 particles) from a 13,671-micrograph data set, 18 threads, 10 iterations: optimisation 35 -> 8 s,
+movie loading from /data1 1.36 -> 0.83 s per movie; same parameters. The scores are identical to those of the old
+loop with 1 thread (with more threads, the old loop's scores already differed from that in the last digits).
+
 Start-up: before any work, polishing (and parameter training) checked every micrograph's motion STAR file and movie
 twice, one file at a time. On a network file system with slow small-file reads this took 11 min 40 s for a
 13,671-micrograph data set (about 20 files/s; once per MPI process). These checks now use 32 threads: 11 s with
@@ -652,6 +662,7 @@ the files in cache (same output).
 | `RELION_POLISH_RECOMBINE_PER_FRAME=1` | old frame combination (one frame at a time; less memory, much slower) |
 | `RELION_POLISH_TIMING=1` | print movie loading times |
 | `RELION_POLISH_META_THREADS=n` | threads that read the per-micrograph motion STAR files at the start (default 32) |
+| `RELION_POLISH_TRAIN_PARALLEL_MICS=0` | parameter training: one micrograph at a time, threads within each fit (old loop) |
 
 # Cluster set-up (GUI defaults and SLURM submission)
 
