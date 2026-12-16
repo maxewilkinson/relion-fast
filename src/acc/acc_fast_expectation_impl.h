@@ -750,7 +750,12 @@ public:
 		// deferred slice-bank stash (streaming per batch, see deferDenseParticles): up to 6 GB, at most a quarter of the budget
 		const char *e_defer = getenv("RELION_FAST_DENSE_DEFER_GB");
 		dd_budget_bytes = (e_defer != NULL) ? (size_t)(atof(e_defer) * 1024. * 1024. * 1024.) : std::min((size_t)6 << 30, budget / 4);
-		if (2 * bankBytes + workBytes <= budget)
+		// The whole bank and the slice bank; with several classes and scale correction also the masked copy of the
+		// bank (buildMaskedBanks) and the scale-correction GEMM output (df_G, up to 1.5 GB)
+		const char *e_mc = getenv("RELION_FAST_DENSE_MULTICLASS");
+		const bool full_masked = baseMLO->mymodel.nr_classes > 1 && baseMLO->do_scale_correction && !(e_mc != NULL && atoi(e_mc) == 0);
+		const size_t full_bytes = (full_masked ? 3 : 2) * bankBytes + workBytes + (full_masked ? ((size_t)3 << 29) : 0);
+		if (full_bytes <= budget)
 		{
 			dense_mode = DENSE_FULL;
 			dense_chunk = nof;
@@ -1410,6 +1415,10 @@ public:
 	// Projections of a particle's significant fine orientations in the subset route are at most this size (bytes):
 	// sub-batches stay below it, and particles that alone would need more go to the dense route
 	size_t subset_max_bytes = (size_t)768 << 20;
+	// Most (particle, fine orientation) entries per call of subsetPass: its per-entry arrays take about 45 bytes each on
+	// the GPU (and as much on the host). Larger batches (very broad posteriors, e.g. early iterations of 3D
+	// classification) are processed in several calls; the results do not change.
+	long subset_max_entries = 12L << 20;
 	// The shifted images of a sub-batch (three buffers of pixels x fine translations per particle) are at most this
 	// size together (bytes); at full size with many translations, 128 particles needed 7.4 GB (box 320)
 	size_t subset_shifted_max_bytes = (size_t)1536 << 20;
@@ -1419,6 +1428,7 @@ public:
 	bool sgd_bp = false;
 	double t_subset = 0.;
 	long n_subset = 0;
+	DevBuf ds_eclass, ds_cne, ds_cebase;   // several classes: class of each entry; per (class, particle) entry ranges
 	DevBuf ds_count, ds_ocoff, ds_oclist, ds_tcbits, ds_epart, ds_eoc, ds_eior, ds_eorient, ds_eocpos,
 	       ds_A, ds_P, ds_Un, ds_D, ds_seg, ds_ne, ds_ebase, ds_Wsum, ds_nsig,
 	       ds_elogpdf, ds_epdfzero, ds_eihid, ds_edirid, ds_feul;
@@ -1438,7 +1448,14 @@ public:
 
 	static bool subsetSupported(MlOptimiser *baseMLO)
 	{
-		return denseSupported(baseMLO) && baseMLO->mymodel.nr_classes == 1;
+		if (!denseSupported(baseMLO)) return false;
+		if (baseMLO->mymodel.nr_classes == 1) return true;
+		// Several classes: 3D classification with global searches (RELION_FAST_SUBSET_MULTICLASS=0: dense route or
+		// RELION's fine pass, as before). Not for 2D classification (its dense route takes every particle) or VDAM.
+		const char *e = getenv("RELION_FAST_SUBSET_MULTICLASS");
+		if (e != NULL && atoi(e) == 0) return false;
+		return baseMLO->mymodel.ref_dim == 3 && !baseMLO->do_grad && !baseMLO->grad_pseudo_halfsets &&
+		       baseMLO->mymodel.orientational_prior_mode == NOPRIOR;
 	}
 
 	// GPU subset pass for packed particles with ids [id0, id0+ns)
@@ -1500,7 +1517,7 @@ public:
 
 		int nw = (nt + 31) / 32;
 		long ne_total = 0;
-		std::vector<int> e_part, e_oc, e_ior, e_orient, e_ocpos, e_ihid, e_dirid;
+		std::vector<int> e_part, e_oc, e_ior, e_orient, e_ocpos, e_ihid, e_dirid, e_class;
 		std::vector<float> e_logpdf;
 		std::vector<unsigned char> e_pdfzero;
 		std::vector<long> ebase(ns);
@@ -1515,6 +1532,27 @@ public:
 			hs_count.resize(ns);
 			FAST_CUDA_CHECK(cudaMemcpyAsync(hs_count.data(), ds_count.p, ns * sizeof(int), cudaMemcpyDeviceToHost, stream));
 			FAST_CUDA_CHECK(cudaStreamSynchronize(stream));
+			{
+				long tot = 0;
+				for (int i = 0; i < ns; i++) tot += (long)hs_count[i] * nor;
+				if (tot > subset_max_entries && ns > 1)
+				{
+					// split into groups of particles with at most subset_max_entries entries (at least one particle each)
+					const std::vector<int> cnt = hs_count;   // hs_count is reused by the calls below
+					std::vector<DenseResult> part;
+					int i0 = 0;
+					while (i0 < ns)
+					{
+						int i1 = i0;
+						long acc = 0;
+						while (i1 < ns && (i1 == i0 || acc + (long)cnt[i1] * nor <= subset_max_entries)) { acc += (long)cnt[i1] * nor; i1++; }
+						subsetPass(baseMLO, id0 + i0, i1 - i0, part, NULL);
+						for (int i = i0; i < i1; i++) res[i] = std::move(part[i - i0]);
+						i0 = i1;
+					}
+					return;   // the calls above counted their particles and time
+				}
+			}
 			hs_ocoff.resize(ns);
 			long total_oc = 0;
 			for (int i = 0; i < ns; i++) { hs_ocoff[i] = total_oc; total_oc += hs_count[i]; }
@@ -1530,6 +1568,7 @@ public:
 			ne_total = total_oc * nor;
 			e_part.resize(ne_total); e_oc.resize(ne_total); e_ior.resize(ne_total); e_orient.resize(ne_total); e_ocpos.resize(ne_total);
 			e_ihid.resize(ne_total); e_dirid.resize(ne_total); e_logpdf.resize(ne_total); e_pdfzero.resize(ne_total);
+			e_class.resize(ne_total);
 			long e = 0;
 			for (int i = 0; i < ns; i++)
 			{
@@ -1545,7 +1584,7 @@ public:
 					for (int ior = 0; ior < nor; ior++, e++)
 					{
 						e_part[e] = i; e_oc[e] = oc; e_ior[e] = ior; e_orient[e] = oc * nor + ior; e_ocpos[e] = pos;
-						e_ihid[e] = ioc; e_dirid[e] = iclass * nr_dir_c + idir;
+						e_ihid[e] = ioc; e_dirid[e] = iclass * nr_dir_c + idir; e_class[e] = (int)iclass;
 						e_logpdf[e] = h_logpdf[oc]; e_pdfzero[e] = h_pdfzero[oc];
 					}
 				}
@@ -1565,6 +1604,36 @@ public:
 			d_eul_table = ds_feul.as<XFLOAT>();
 		}
 		if (ne_total == 0) return;
+		// Several classes (global searches only): the entries of a particle are ordered by coarse orientation, i.e. by
+		// class; the projections, the scale-correction sums and the backprojection are done class by class
+		const int K = (lf == NULL) ? baseMLO->mymodel.nr_classes : 1;
+		const bool mc = K > 1;
+		std::vector<int> cne;
+		std::vector<long> cebase;
+		if (mc)
+		{
+			cne.assign((size_t)K * ns, 0);
+			cebase.assign((size_t)K * ns, 0);
+			for (int i = 0; i < ns; i++)
+			{
+				int last = -1;
+				for (long e = ebase[i]; e < ebase[i] + ne[i]; e++)
+				{
+					const int c = e_class[e];
+					if (c < last || c >= K) REPORT_ERROR("fast refine: subset entries are not ordered by class");
+					if (c != last) { cebase[(size_t)c*ns + i] = e; last = c; }
+					cne[(size_t)c*ns + i]++;
+				}
+				for (int c = 0; c < K; c++)
+					if (cne[(size_t)c*ns + i] == 0) cebase[(size_t)c*ns + i] = ebase[i];
+			}
+			ds_eclass.ensure(ne_total * sizeof(int));
+			ds_cne.ensure((size_t)K * ns * sizeof(int));
+			ds_cebase.ensure((size_t)K * ns * sizeof(long));
+			FAST_CUDA_CHECK(cudaMemcpyAsync(ds_eclass.p, e_class.data(), ne_total*sizeof(int), cudaMemcpyHostToDevice, stream));
+			FAST_CUDA_CHECK(cudaMemcpyAsync(ds_cne.p, cne.data(), (size_t)K*ns*sizeof(int), cudaMemcpyHostToDevice, stream));
+			FAST_CUDA_CHECK(cudaMemcpyAsync(ds_cebase.p, cebase.data(), (size_t)K*ns*sizeof(long), cudaMemcpyHostToDevice, stream));
+		}
 		ds_epart.ensure(ne_total * sizeof(int)); ds_eoc.ensure(ne_total * sizeof(int)); ds_eior.ensure(ne_total * sizeof(int));
 		ds_eorient.ensure(ne_total * sizeof(int)); ds_eocpos.ensure(ne_total * sizeof(int));
 		ds_eihid.ensure(ne_total * sizeof(int)); ds_edirid.ensure(ne_total * sizeof(int));
@@ -1585,7 +1654,6 @@ public:
 		FAST_CUDA_CHECK(cudaMemsetAsync(ds_A.p, 0, ne_total*sizeof(float), stream));
 
 		FastKernels::FastProj pk = makeProj(dense_bundle, 0, fxdim, fydim);
-		AccBackprojector &BP = dense_bundle->backprojectors[0];
 
 		// ---- sub-batches bounded by memory
 		size_t maxPbytes = subset_max_bytes;
@@ -1618,10 +1686,10 @@ public:
 			ds_seg.ensure(nb * sizeof(long));
 			FAST_CUDA_CHECK(cudaMemcpyAsync(ds_seg.p, seg.data(), nb*sizeof(long), cudaMemcpyHostToDevice, stream));
 			df_AAraw.ensure((size_t)ldp2f * nb * sizeof(float));
-			df_S2.ensure((size_t)nb * npf * sizeof(float));
-			df_AA.ensure((size_t)nb * npf * sizeof(float));
-			df_XA.ensure((size_t)nb * npf * sizeof(float));
-			df_Wtot.ensure((size_t)nb * sizeof(float));
+			df_S2.ensure((size_t)K * nb * npf * sizeof(float));
+			df_AA.ensure((size_t)K * nb * npf * sizeof(float));
+			df_XA.ensure((size_t)K * nb * npf * sizeof(float));
+			df_Wtot.ensure((size_t)K * nb * sizeof(float));
 			df_Tsum.ensure((size_t)nb * ntf * sizeof(float));
 
 			{
@@ -1633,6 +1701,7 @@ public:
 						df_px.as<int>(), df_py.as<int>(), df_pxb.as<int>(), df_pyb.as<int>(),
 						df_tx.as<float>(), df_ty.as<float>(), npf, ntf, ldkf, df_Y.as<float>(), df_Z.as<float>());
 			}
+			if (!mc)
 			{
 				FastKernels::subset_project<<<std::min(ne_sub, 1L<<20), FAST_BLOCK, 0, stream>>>(pk, d_eul_table,
 						ds_epart.as<int>(), ds_eorient.as<int>(), df_px.as<int>(), df_py.as<int>(),
@@ -1640,6 +1709,17 @@ public:
 						ds_P.as<float>() - (size_t)e0 * ldkf, ds_A.as<float>());
 				FAST_CUDA_CHECK(cudaGetLastError());
 			}
+			else
+				for (int c = 0; c < K; c++)
+				{
+					if (class_num_c[c] == 0) continue;
+					FastKernels::FastProj pkc = makeProj(dense_bundle, c, fxdim, fydim);
+					FastKernels::subset_project<<<std::min(ne_sub, 1L<<20), FAST_BLOCK, 0, stream>>>(pkc, d_eul_table,
+							ds_epart.as<int>(), ds_eorient.as<int>(), df_px.as<int>(), df_py.as<int>(),
+							df_a.as<float>(), ldp2f, npf, ldkf, e0, ne_sub,
+							ds_P.as<float>() - (size_t)e0 * ldkf, ds_A.as<float>(), ds_eclass.as<int>(), c);
+					FAST_CUDA_CHECK(cudaGetLastError());
+				}
 			// per particle scoring GEMMs: D_b (ne_b x ntf) = P_b^T Y_b
 			for (int i = 0; i < nb; i++)
 			{
@@ -1762,6 +1842,7 @@ public:
 				int b = b0 + i;
 				const float *Pb = ds_P.as<float>() + (size_t)(ebase[b] - e0) * ldkf;
 				const float *Wb = ds_D.as<float>() + seg[i];
+				if (!mc)
 				FAST_CUBLAS_CHECK(cublasGemmEx(cublas, CUBLAS_OP_N, CUBLAS_OP_N, ldkf, ntf, ne[b], &one,
 						Pb, CUDA_R_32F, ldkf, Wb, CUDA_R_32F, ne[b], &zero,
 						df_V.as<float>() + (size_t)i * ntf * ldkf, CUDA_R_32F, ldkf, ct, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
@@ -1769,6 +1850,7 @@ public:
 						df_Z.as<float>() + (size_t)i * ntf * ldkf, CUDA_R_32F, ldkf, Wb, CUDA_R_32F, ne[b], &zero,
 						ds_Un.as<float>() + (size_t)(ebase[b] - e0) * ldkf, CUDA_R_32F, ldkf, ct, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
 			}
+			if (!mc)
 			{
 				dim3 g2((npf + 127)/128, nb);
 				FastKernels::subset_aaraw<<<g2, 128, 0, stream>>>(ds_P.as<float>() - (size_t)e0 * ldkf, ldkf, ds_Wsum.as<float>(),
@@ -1777,7 +1859,46 @@ public:
 						df_V.as<float>(), df_AAraw.as<float>(), df_Wtot.as<float>(), df_px.as<int>(), df_py.as<int>(),
 						df_tx.as<float>(), df_ty.as<float>(), npf, ntf, ldkf, ldp2f, df_S2.as<float>(), df_AA.as<float>(), df_XA.as<float>());
 			}
+			else
 			{
+				// per class: V_bc = P_bc W_bc and the pixel sums of class c (outputs [c][b][p]; S2 summed over the classes)
+				dim3 g2((npf + 127)/128, nb);
+				for (int c = 0; c < K; c++)
+				{
+					for (int i = 0; i < nb; i++)
+					{
+						int b = b0 + i;
+						const int nc = cne[(size_t)c*ns + b];
+						float *Vi = df_V.as<float>() + (size_t)i * ntf * ldkf;
+						if (nc == 0)
+						{
+							FAST_CUDA_CHECK(cudaMemsetAsync(Vi, 0, (size_t)ntf * ldkf * sizeof(float), stream));
+							continue;
+						}
+						const long r0 = cebase[(size_t)c*ns + b] - ebase[b];
+						const float *Pbc = ds_P.as<float>() + (size_t)(ebase[b] - e0 + r0) * ldkf;
+						const float *Wbc = ds_D.as<float>() + seg[i] + r0;
+						FAST_CUBLAS_CHECK(cublasGemmEx(cublas, CUBLAS_OP_N, CUBLAS_OP_N, ldkf, ntf, nc, &one,
+								Pbc, CUDA_R_32F, ldkf, Wbc, CUDA_R_32F, ne[b], &zero,
+								Vi, CUDA_R_32F, ldkf, ct, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+					}
+					FastKernels::subset_aaraw<<<g2, 128, 0, stream>>>(ds_P.as<float>() - (size_t)e0 * ldkf, ldkf, ds_Wsum.as<float>(),
+							ds_cne.as<int>() + (size_t)c*ns + b0, ds_cebase.as<long>() + (size_t)c*ns + b0, npf, ldp2f,
+							df_AAraw.as<float>(), df_Wtot.as<float>() + (size_t)c*nb);
+					FastKernels::pixel_stats<<<g2, 128, 0, stream>>>(df_X.as<float>() + (size_t)b0*2*npf, df_Cw.as<float>() + (size_t)b0*npf,
+							df_V.as<float>(), df_AAraw.as<float>(), df_Wtot.as<float>() + (size_t)c*nb, df_px.as<int>(), df_py.as<int>(),
+							df_tx.as<float>(), df_ty.as<float>(), npf, ntf, ldkf, ldp2f, df_S2.as<float>() + (size_t)c*nb*npf,
+							df_AA.as<float>() + (size_t)c*nb*npf, df_XA.as<float>() + (size_t)c*nb*npf);
+				}
+				FAST_CUDA_CHECK(cudaGetLastError());
+			}
+			{
+				for (int c = 0; c < K; c++)
+				{
+				if (mc && class_num_c[c] == 0) continue;
+				AccBackprojector &BPc = dense_bundle->backprojectors[mc ? c : 0];
+				const long *bp_ebase = mc ? ds_cebase.as<long>() + (size_t)c*ns : ds_ebase.as<long>();
+				const int *bp_ne = mc ? ds_cne.as<int>() + (size_t)c*ns : ds_ne.as<int>();
 				if (useBpHash())
 				{
 					const char *eb = getenv("RELION_FAST_BP_HASH_BITS"), *ep = getenv("RELION_FAST_BP_HASH_PIXELS");
@@ -1790,9 +1911,9 @@ public:
 						cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem)); attr_bits = TB; } \
 					FastKernels::subset_backproject_hash<TB><<<gh, FAST_BLOCK, smem, stream>>>(ds_Un.as<float>(), ldkf, ds_Wsum.as<float>(), \
 						df_Q.as<float>(), ldp2f, ds_eorient.as<int>(), d_eul_table, df_pxb.as<int>(), df_pyb.as<int>(), \
-						df_porder.as<int>(), npf, pg, ds_ebase.as<long>(), ds_ne.as<int>(), b0, e0, \
-						BP.d_mdlReal, BP.d_mdlImag, BP.d_mdlWeight, BP.maxR2, (XFLOAT)BP.padding_factor, \
-						(unsigned)BP.mdlX, (unsigned)BP.mdlY, BP.mdlInitY, BP.mdlInitZ, BP.mdlZ); }
+						df_porder.as<int>(), npf, pg, bp_ebase, bp_ne, b0, e0, \
+						BPc.d_mdlReal, BPc.d_mdlImag, BPc.d_mdlWeight, BPc.maxR2, (XFLOAT)BPc.padding_factor, \
+						(unsigned)BPc.mdlX, (unsigned)BPc.mdlY, BPc.mdlInitY, BPc.mdlInitZ, BPc.mdlZ); }
 					if (tbits == 11) FAST_BP_HASH_LAUNCH(11)
 					else if (tbits == 13) FAST_BP_HASH_LAUNCH(13)
 					else FAST_BP_HASH_LAUNCH(12)
@@ -1805,8 +1926,10 @@ public:
 				FastKernels::subset_backproject<<<gbp, FAST_BLOCK, 0, stream>>>(ds_Un.as<float>(), ldkf, ds_Wsum.as<float>(),
 						df_Q.as<float>(), ldp2f, ds_epart.as<int>(), ds_eorient.as<int>(), d_eul_table,
 						df_pxb.as<int>(), df_pyb.as<int>(), npf, e0, ne_sub,
-						BP.d_mdlReal, BP.d_mdlImag, BP.d_mdlWeight, BP.maxR2, (XFLOAT)BP.padding_factor,
-						(unsigned)BP.mdlX, (unsigned)BP.mdlY, BP.mdlInitY, BP.mdlInitZ, pch, BP.mdlZ);
+						BPc.d_mdlReal, BPc.d_mdlImag, BPc.d_mdlWeight, BPc.maxR2, (XFLOAT)BPc.padding_factor,
+						(unsigned)BPc.mdlX, (unsigned)BPc.mdlY, BPc.mdlInitY, BPc.mdlInitZ, pch, BPc.mdlZ,
+						mc ? ds_eclass.as<int>() : NULL, mc ? c : -1);
+				}
 				}
 				FastKernels::subset_direction_weights<<<(ne_sub + 255)/256, 256, 0, stream>>>(ds_Wsum.as<float>() + e0,
 						ds_edirid.as<int>() + e0, ne_sub, df_dirw.as<double>());
@@ -1820,7 +1943,7 @@ public:
 					bp_stat_entries += ne_sub; bp_stat_nonzero += nz; bp_stat_particles += nb;
 				}
 			}
-			std::vector<float> h_S2((size_t)nb * npf), h_AA((size_t)nb * npf), h_XA((size_t)nb * npf), h_T((size_t)nb * ntf), h_W(nb);
+			std::vector<float> h_S2((size_t)K * nb * npf), h_AA((size_t)K * nb * npf), h_XA((size_t)K * nb * npf), h_T((size_t)nb * ntf), h_W((size_t)K * nb);
 			FAST_CUDA_CHECK(cudaMemcpyAsync(h_S2.data(), df_S2.p, h_S2.size()*sizeof(float), cudaMemcpyDeviceToHost, stream));
 			FAST_CUDA_CHECK(cudaMemcpyAsync(h_AA.data(), df_AA.p, h_AA.size()*sizeof(float), cudaMemcpyDeviceToHost, stream));
 			FAST_CUDA_CHECK(cudaMemcpyAsync(h_XA.data(), df_XA.p, h_XA.size()*sizeof(float), cudaMemcpyDeviceToHost, stream));
@@ -1836,10 +1959,29 @@ public:
 				R.max_weight = FastHost::uintToFloat((unsigned int)(h_arg[i] >> 32));
 				R.fineIdx = (size_t)(0xffffffffu - (unsigned int)(h_arg[i] & 0xffffffffull));
 				R.sigw = FastHost::uintToFloat(h_thrbits[i]);
-				R.Wtot = h_W[i];
-				R.S2.assign(h_S2.begin() + (size_t)i*npf, h_S2.begin() + (size_t)(i+1)*npf);
-				R.AA.assign(h_AA.begin() + (size_t)i*npf, h_AA.begin() + (size_t)(i+1)*npf);
-				R.XA.assign(h_XA.begin() + (size_t)i*npf, h_XA.begin() + (size_t)(i+1)*npf);
+				if (!mc)
+				{
+					R.Wtot = h_W[i];
+					R.S2.assign(h_S2.begin() + (size_t)i*npf, h_S2.begin() + (size_t)(i+1)*npf);
+					R.AA.assign(h_AA.begin() + (size_t)i*npf, h_AA.begin() + (size_t)(i+1)*npf);
+					R.XA.assign(h_XA.begin() + (size_t)i*npf, h_XA.begin() + (size_t)(i+1)*npf);
+				}
+				else
+				{
+					// AA/XA per class ([c*npf + p], masked per class in the epilogue); S2 and Wtot summed over the classes
+					R.Wtot = 0.f;
+					R.S2.assign(npf, 0.f);
+					R.AA.resize((size_t)K * npf);
+					R.XA.resize((size_t)K * npf);
+					for (int c = 0; c < K; c++)
+					{
+						const size_t o = ((size_t)c*nb + i) * npf;
+						R.Wtot += h_W[(size_t)c*nb + i];
+						for (int p = 0; p < npf; p++) R.S2[p] += h_S2[o + p];
+						std::copy(h_AA.begin() + o, h_AA.begin() + o + npf, R.AA.begin() + (size_t)c*npf);
+						std::copy(h_XA.begin() + o, h_XA.begin() + o + npf, R.XA.begin() + (size_t)c*npf);
+					}
+				}
 				R.Tsum.assign(h_T.begin() + (size_t)i*ntf, h_T.begin() + (size_t)(i+1)*ntf);
 			}
 			b0 = b1;
@@ -3172,6 +3314,10 @@ void fastExpectationSomeParticles(MlOptimiser *baseMLO, long int my_first_part_i
 	if (fine_ok)
 	{
 		bool use_subset = E->subset_enabled && Engine::subsetSupported(baseMLO);
+		// Several classes: the subset route only replaces RELION's per-particle fine pass, i.e. when the dense route
+		// cannot take every particle (more than dense_all_max_orient fine orientations, e.g. healpix order 3)
+		if (use_subset && baseMLO->mymodel.nr_classes > 1 && E->dense_enabled && E->nof <= E->dense_all_max_orient)
+			use_subset = false;
 		// The dense route costs ~ (all fine orientations) per particle, the subset route ~ (significant ones):
 		// only use the dense route when a sizeable fraction of all coarse samples is significant.
 		long thr = E->dense_threshold;

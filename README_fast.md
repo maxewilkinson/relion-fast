@@ -52,7 +52,10 @@ Expectation step (per batch of 2048 particles per MPI rank):
      bank") and backprojected once at the end of the iteration.
    * *Subset route* (peaked posteriors, and all local searches). Each particle gets its own list
      of fine orientations (children of its significant coarse samples), with per-particle GEMMs
-     and direct backprojection.
+     and direct backprojection. With several classes (3D classification), the subset route is used when the dense
+     route cannot take every particle (more than 150,000 fine orientations, e.g. healpix order 3): the projections,
+     scale-correction sums and backprojections are then done class by class. Before December 2026 these particles
+     went through RELION's own fine pass (`RELION_FAST_SUBSET_MULTICLASS=0` restores this).
 
    Both routes compute exactly the statistics of RELION's `storeWeightedSums`: wdiff2 (sigma2
    noise), norm and scale corrections, offsets, pdf_direction, metadata, and so on.
@@ -99,6 +102,8 @@ routes), local searches, the final combined-halves iteration, and 3D classificat
 | local search (20k, healpix 6) | 100% | LL identical; half-map corr 0.999999; FSC identical |
 | final iteration (20k, Nyquist) | 100% | final map corr 0.99994; FSC difference < 0.001; same resolution |
 | 3D classification K=3 (5k) | 99.9% | 99.96% same class; class distributions to 1e-4; map corr 0.999999 |
+| 3D classification K=4, healpix 3, subset route vs RELION's fine pass (2k, 1 iteration) | 100% | 100% same class; per-particle scale-correction sums to 1e-4; map corr 1.00000; LL identical |
+| same, 100k particles, 2 iterations (3 runs: new, old, old) | as old vs old | same class 91.0-92.6% (old vs old 92.9%); map corr 0.99962-0.99987 (old vs old 0.99971-0.99988); class distributions to 1e-3 |
 | CC first iteration (20k) | 99.9% | half-map corr 0.99997 |
 
 Two complete, independent auto-refinements (standard vs fast, same input and random seed) reach the same final
@@ -136,6 +141,19 @@ The global-search iterations gain most (> 20x): they are dominated by the coarse
 GEMMs. Local searches and the final iteration gain about 5x: there, the remaining cost is mostly backprojection
 (atomic additions into the 3D arrays, the same work as in RELION) and the per-iteration overheads (reconstruction,
 FSC, writing files: about 2 s per iteration).
+
+3D classification with alignment on a large data set (1,304,607 particles, box 72, 2.57 A/pixel, K=4,
+`--healpix_order 3 --offset_range 3 --offset_step 2`, Blush, 3 MPI x 6 threads, one GPU; continued from its iteration
+10):
+
+| | per iteration | expectation step |
+|---|---|---|
+| `relion_refine_mpi`, one H200 (the original job: 25 iterations in 42 h) | 100-110 min | |
+| `relion_refine_fast_mpi` before December 2026, one A40 | 28 min | 1639 s (1365 s in RELION's fine pass) |
+| `relion_refine_fast_mpi`, one A40 | 12 min | 691 s (coarse pass 282 s, subset route 327 s) |
+
+Peak memory of the whole job on the 100k-particle subset: 9 GB before, 3.7 GB now (RELION's fine pass kept large
+per-particle arrays).
 
 Known remaining inefficiency: on large datasets, the first iteration at a finer healpix order can have thousands of
 particles with very broad posteriors. Their slice banks are backprojected in several flushes (`RELION_FAST_DENSE_DEFER_GB`,
@@ -257,7 +275,9 @@ CPU or GPU (20,000 particles on local disk, K=4, Blush, 5 iterations, 18 CPUs an
 With all 136,614 particles (same node, local disk, 4 iterations): 286 s without GPU (expectation 50-56 s and
 maximization 27 s in iterations 3-4, peak memory 15.7 GB) and 218 s with `--gpu` (expectation the same,
 maximization 9-10 s, 12.1 GB). With many particles the expectation step dominates, which runs on the CPU in both
-cases: more CPUs help more than a GPU (52 CPUs, 5 x 12: 118 s; see the table above).
+cases: more CPUs help more than a GPU (52 CPUs, 5 x 12: 118 s; see the table above). On a 24-CPU node of the gpu
+partition (one A40, 3 x 8, same 136,614 particles): 213 s without `--gpu` (Blush on the GPU anyway), 230 s with
+`--gpu`, and 861 s with `relion_refine_mpi` (27.8 GB).
 
 On the CPU, Blush takes 11-16 s per class and iteration at box 320 on 18-6 cores (mostly the network itself, which
 cannot be made faster without changing its results), and the split into MPI processes and threads hardly matters.
@@ -317,7 +337,10 @@ Fixed in December 2026: 3D classification with several classes could stop with "
 argument" (more than 65535 orientations put in the y dimension of a kernel launch grid; now in x). The final
 iteration of auto-refine could run out of GPU memory with large boxes (box 320, 2 processes on a 48 GB GPU): the
 shifted images of up to 128 particles at full size and with all fine translations (7.4 GB) were not limited; they
-are now kept below 1.5 GB (`RELION_FAST_SUBSET_SHIFTED_MB`).
+are now kept below 1.5 GB (`RELION_FAST_SUBSET_SHIFTED_MB`). With several classes and scale correction, the choice
+of the dense route's mode did not count the class-masked copy of the projection bank (and its 1.5 GB work array), so
+early iterations with healpix order 3 on a single 48 GB GPU could run out of memory; it is counted now. The subset
+route processes very broad posteriors in groups of at most 12.6 million (particle, orientation) entries.
 
 ## Environment variables (all optional)
 
@@ -336,6 +359,7 @@ are now kept below 1.5 GB (`RELION_FAST_SUBSET_SHIFTED_MB`).
 | `RELION_FAST_DENSE_DEFER_GB` | 6 | GPU memory used to collect broad-posterior particles before backprojecting |
 | `RELION_FAST_BP_HASH` | 1 | 0 = plain atomic backprojection in the subset route |
 | `RELION_FAST_SUBSET_SHIFTED_MB` | 1536 | GPU memory for the shifted images of a sub-batch of particles (fine passes) |
+| `RELION_FAST_SUBSET_MULTICLASS` | 1 | 0 = 3D classification with more than 150,000 fine orientations uses RELION's fine pass for the particles the dense route does not take (as before December 2026) |
 | `RELION_FAST_VERBOSE` | 0 | 1 = print detailed timings and route statistics (CPU expectation: time per stage) |
 | `RELION_FAST_READ_THREADS` | max(16, threads) | threads reading the images of a batch (CPU expectation step) |
 | `RELION_FAST_FFTW_THREADS` | 1 | 0 = single-threaded FFTW for reference maps and reconstructions (as in RELION) |

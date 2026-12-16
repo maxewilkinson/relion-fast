@@ -986,13 +986,15 @@ __global__ void subset_project(
 		const int * __restrict__ px, const int * __restrict__ py,
 		const float * __restrict__ a, int ldp2,    // [b*ldp2 + p]
 		int npix, int ldk, long e0, long n,
-		float * __restrict__ P, float * __restrict__ A)
+		float * __restrict__ P, float * __restrict__ A,
+		const int * __restrict__ e_class = NULL, int want_class = -1)   // several classes: only the entries of want_class
 {
 	__shared__ XFLOAT eu[9];
 	__shared__ float s[FAST_BLOCK];
 	int pend = max(npix, ldk - 2*npix);
 	for (long e = e0 + blockIdx.x; e < e0 + n; e += gridDim.x)
 	{
+		if (e_class != NULL && e_class[e] != want_class) continue;   // uniform within the block
 		__syncthreads();
 		if (threadIdx.x < 9) eu[threadIdx.x] = eulers_f[(size_t)e_orient[e] * 9 + threadIdx.x];
 		__syncthreads();
@@ -1347,13 +1349,15 @@ __global__ void subset_backproject(
 		const XFLOAT * __restrict__ eulers_f, const int * __restrict__ pxb, const int * __restrict__ pyb, int npix,
 		long e0, long n,
 		XFLOAT *g_model_real, XFLOAT *g_model_imag, XFLOAT *g_model_weight,
-		int max_r2, XFLOAT padding_factor, unsigned mdl_x, unsigned mdl_y, int mdl_inity, int mdl_initz, int pchunk, int mdl_z)
+		int max_r2, XFLOAT padding_factor, unsigned mdl_x, unsigned mdl_y, int mdl_inity, int mdl_initz, int pchunk, int mdl_z,
+		const int * __restrict__ e_class = NULL, int want_class = -1)   // several classes: only the entries of want_class
 {
 	// blockIdx.y selects a chunk of pixels: blocks in flight then cover a smaller part of the volume (L2 locality)
 	const int pbeg = blockIdx.y * pchunk;
 	const int pend = min(npix, pbeg + pchunk);
 	for (long e = e0 + blockIdx.x; e < e0 + n; e += gridDim.x)
 	{
+		if (e_class != NULL && e_class[e] != want_class) continue;
 		float ws = Wsum[e];
 		if (ws == 0.f) continue;
 		for (int p = pbeg + threadIdx.x; p < pend; p += blockDim.x)
