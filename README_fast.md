@@ -194,7 +194,9 @@ RELION's CPU expectation code for these runs and makes it, and everything around
 * **Waiting without polling**: MPI processes that wait (the leader during the expectation step, the processes that
   have finished their classes in the maximization step) used to keep a CPU busy polling, which slowed the threads of
   the others (one polling process made Blush on 18 CPU threads 1.8x slower); they now sleep while they wait
-  (`RELION_FAST_SLEEPY_WAIT=0`: as RELION). With Blush on the CPU: 223 s -> 190 s for the run below.
+  (`RELION_FAST_SLEEPY_WAIT=0`: as RELION). With Blush on the CPU and 3 x 6 on 18 CPUs: 223 s -> 190 s (20,000
+  particles), 314 s -> 286 s (136,614 particles); no difference with 5 x 12 on 52 CPUs (136 s / 145 s, i.e. noise),
+  where every class has its own MPI process and nobody waits long.
 * **Blush** (classification): `relion_python_blush` runs `relion_blush_fast.py`, the same model and maths with a much
   faster preparation of its input (RELION's Blush resamples the whole padded box in float64 with a single-threaded
   640^3 FFT, while holding the GPU). Output equal to RELION's Blush within 2e-7 (relative). When the expectation step
