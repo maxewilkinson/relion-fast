@@ -23,6 +23,7 @@
 #include "motion_helper.h"
 
 #include <src/jaz/single_particle/micrograph_handler.h>
+#include <src/jaz/single_particle/movie_loader.h>
 #include <src/jaz/single_particle/obs_model.h>
 #include <src/jaz/single_particle/stack_helper.h>
 #include <src/jaz/single_particle/vtk_helper.h>
@@ -232,6 +233,13 @@ void FrameRecombiner::init(
 	}
 }
 
+// RELION_POLISH_RECOMBINE_PER_FRAME=1: load every frame separately, as before (less memory)
+static bool perFrame()
+{
+	static const bool on = getenv("RELION_POLISH_RECOMBINE_PER_FRAME") != NULL && atoi(getenv("RELION_POLISH_RECOMBINE_PER_FRAME")) != 0;
+	return on;
+}
+
 void FrameRecombiner::process(const std::vector<MetaDataTable>& mdts, long g_start, long g_end)
 {
 	int barstep;
@@ -279,6 +287,8 @@ void FrameRecombiner::process(const std::vector<MetaDataTable>& mdts, long g_sta
 			continue;
 		}
 
+
+		if (g < g_end) micrographHandler->prefetchMovie(mdts[g+1], nr_omp_threads);
 
 		FileName fn_root = MotionRefiner::getOutputFileNameRoot(outPath, mdtOut);
 		std::vector<std::vector<d2Vector>> priorShift;
@@ -345,6 +355,44 @@ void FrameRecombiner::process(const std::vector<MetaDataTable>& mdts, long g_sta
 					}
 				}
 			}
+		}
+		else if (!perFrame())
+		{
+			// The movie is decoded once (frames in parallel) and all frames of all particles are extracted at once:
+			// the same computations as loading every frame separately (below), which re-read and re-decoded the
+			// movie for every frame. Needs as much memory as the motion estimation (which also holds all frames).
+			std::vector<std::vector<d2Vector>> shiftAll(pc, std::vector<d2Vector>(fc, d2Vector(0)));
+			std::vector<std::vector<Image<Complex>>> allFrames;
+			const double t_r0 = omp_get_wtime();
+			double t_r1;
+			{
+				const BufferedImage<float>& frames = micrographHandler->loadMovieFrames(mdtOut, nr_omp_threads);
+				t_r1 = omp_get_wtime();
+				allFrames = micrographHandler->extractParticles(
+						mdtOut, frames, s_out[ogmg], angpix_out[ogmg],
+						&priorShift, &shiftAll, data_angpix[ogmg], nr_omp_threads);
+			}
+			const double t_r2 = omp_get_wtime();
+
+			#pragma omp parallel for num_threads(nr_omp_threads)
+			for (int p = 0; p < pc; p++)
+			{
+				for (int f = 0; f < fc; f++)
+				{
+					RawImage<Complex> obs(allFrames[p][f]);
+
+					Translation::shiftInFourierSpace2D(obs, -shiftAll[p][f].x, -shiftAll[p][f].y);
+
+					for (int y = 0; y < s_out[ogmg]; y++)
+					for (int x = 0; x < sh_out[ogmg]; x++)
+					{
+						sumStack(x,y,p) += freqWeights[ogmg][f](y,x) * obs(x,y);
+					}
+				}
+			}
+			if (polishTiming())
+				std::cerr << " combine " << g << " (" << pc << " particles): load frames " << t_r1 - t_r0 << " s, extract "
+				          << t_r2 - t_r1 << " s, shift+sum " << omp_get_wtime() - t_r2 << " s (allocation/release incl.)" << std::endl;
 		}
 		else
 		{

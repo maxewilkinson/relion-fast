@@ -174,6 +174,9 @@ void MotionRefinerMpi::runWithRecombination()
 
 		for (int m = my_first_total_micrograph_no_FCC; m <= my_last_total_micrograph_no_FCC; m++)
 		{
+			// frames reused between motion estimation and frame combination; next movie read in the background
+			if (m < my_last_total_micrograph_no_FCC) micrographHandler.prefetchMovie(chosenMdts[m+1], nr_omp_threads);
+
 			if (estimateMotion && motionUnfinished[m])
 			{
 				if (debug)

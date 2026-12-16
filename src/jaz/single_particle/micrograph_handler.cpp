@@ -364,9 +364,77 @@ std::vector<std::vector<Image<Complex>>> MicrographHandler::loadMovie(
 		REPORT_ERROR("ERROR: MicrographHandler::loadMovie - MicrographHandler not initialized.");
 	}
 	
-
 	const int nr_omp_threads = fts.size();
 
+	const bool returnSingleFrame = single_frame_relative_index >= 0;
+	
+	if (returnSingleFrame && offsets_in != 0 && (*offsets_in)[0].size() != 1)
+	{
+		REPORT_ERROR_STR("MicrographHandler::loadMovie: attempting to read one single frame "
+						 << "while the initial trajectories contain more than one position");
+	}
+
+	// the single frame is relative to firstFrame (it used to be taken as absolute, i.e. a different frame with
+	// --first_frame > 1)
+	const int frame0 = returnSingleFrame? firstFrame + single_frame_relative_index : firstFrame;
+	const int fc = returnSingleFrame? 1 : lastFrame - firstFrame + 1;
+
+	const BufferedImage<float>& muGraph = readFrames(mdt, frame0, fc, nr_omp_threads);
+
+	std::vector<std::vector<Image<Complex>>> movie = SpaExtraction::extractMovieStackFS(
+			mdt, muGraph, s,
+			angpix, coords_angpix, movie_angpix, data_angpix,
+			offsets_in, offsets_out, 
+			nr_omp_threads);
+	
+	const int pc = movie.size();
+
+	if (!returnSingleFrame)
+	{
+		#pragma omp parallel for num_threads(nr_omp_threads)
+		for (int p = 0; p < pc; p++)
+		{
+			RFLOAT scale2 = StackHelper::computePower(movie[p], false);
+			
+			for (int f = 0; f < fc; f++)
+			{
+				// NOTE: sqrt(fc) is a legacy scaling factor.
+				// It probably shouldn't be there.
+				//                   --JZ
+				RawImage<Complex>(movie[p][f]) /= s * sqrt(scale2 / fc); 
+			}
+		}
+	}
+
+	return movie;
+}
+
+const BufferedImage<float>& MicrographHandler::loadMovieFrames(const MetaDataTable& mdt, int nr_omp_threads)
+{
+	if (!ready)
+	{
+		REPORT_ERROR("ERROR: MicrographHandler::loadMovieFrames - MicrographHandler not initialized.");
+	}
+
+	return readFrames(mdt, firstFrame, lastFrame - firstFrame + 1, nr_omp_threads);
+}
+
+std::vector<std::vector<Image<Complex>>> MicrographHandler::extractParticles(
+		const MetaDataTable& mdt, const BufferedImage<float>& frames, int s, double angpix,
+		const std::vector<std::vector<gravis::d2Vector>>* offsets_in,
+		std::vector<std::vector<gravis::d2Vector>>* offsets_out,
+		double data_angpix, int nr_omp_threads)
+{
+	return SpaExtraction::extractMovieStackFS(
+			mdt, frames, s,
+			angpix, coords_angpix, movie_angpix, data_angpix,
+			offsets_in, offsets_out,
+			nr_omp_threads);
+}
+
+const BufferedImage<float>& MicrographHandler::readFrames(const MetaDataTable& mdt, int frame0, int fc, int nr_omp_threads)
+{
+	const double t0 = omp_get_wtime();
 	std::string metaFn = getMicrographMetadataFilename(mdt, true);
 	Micrograph micrograph = Micrograph(metaFn);
 
@@ -403,6 +471,17 @@ std::vector<std::vector<Image<Complex>>> MicrographHandler::loadMovie(
 	}
 
 	const bool isEER = EERRenderer::isEER(movieFn);
+	if (polishTiming()) std::cerr << "   readFrames: metadata+defect mask " << omp_get_wtime() - t0 << " s" << std::endl;
+
+	static const bool reuse = (getenv("RELION_POLISH_REUSE_FRAMES") == NULL || atoi(getenv("RELION_POLISH_REUSE_FRAMES")) != 0);
+	const std::string key = movieFn + "|" + gainFn + "|" + integerToString(frame0) + "|" + integerToString(fc) + "|"
+			+ floatToString(hotCutoff) + "|" + integerToString(eer_upsampling) + "|" + integerToString(eer_grouping);
+	if (reuse && key == frameBufferKey)
+	{
+		if (polishTiming()) std::cerr << "   readFrames: reusing the frames of " << movieFn << std::endl;
+		return frameBuffer;
+	}
+	frameBufferKey = "";
 
 	if (mgHasGain)
 	{
@@ -430,7 +509,6 @@ std::vector<std::vector<Image<Complex>>> MicrographHandler::loadMovie(
 				DIRECT_MULTIDIM_ELEM(defectMask, n) = true;
 	}
 	
-	BufferedImage<float> muGraph;
 	
 	RawImage<RFLOAT> gainRef_new(lastGainRef);
 	RawImage<bool> defectMask_new(defectMask);
@@ -438,17 +516,6 @@ std::vector<std::vector<Image<Complex>>> MicrographHandler::loadMovie(
 	RawImage<RFLOAT>* gainRefToUse = mgHasGain? &gainRef_new : 0;
 	RawImage<bool>* defectMaskToUse = hasDefect? &defectMask_new : 0;
 	
-	const bool returnSingleFrame = single_frame_relative_index >= 0;
-	
-	if (returnSingleFrame && offsets_in != 0 && (*offsets_in)[0].size() != 1)
-	{
-		REPORT_ERROR_STR("MicrographHandler::loadMovie: attempting to read one single frame "
-						 << "while the initial trajectories contain more than one position");
-	}
-
-	const int frame0 = returnSingleFrame? single_frame_relative_index : firstFrame;
-	const int fc = returnSingleFrame? 1 : lastFrame - firstFrame + 1;
-				
 	if (isEER)			
 	{
 		if (eer_upsampling < 0)
@@ -461,47 +528,31 @@ std::vector<std::vector<Image<Complex>>> MicrographHandler::loadMovie(
 			eer_grouping = micrograph.getEERGrouping();
 		}
 
-		muGraph = MovieLoader::readEER<float>(
-			movieFn, gainRefToUse, defectMaskToUse,
+		MovieLoader::readEER<float>(
+			frameBuffer, movieFn, gainRefToUse, defectMaskToUse,
 			frame0, fc,
 			eer_upsampling, eer_grouping,
 			nr_omp_threads);
 	}
 	else
 	{
-		muGraph = MovieLoader::readDense<float>(
-			movieFn, gainRefToUse, defectMaskToUse,
+		MovieLoader::readDense<float>(
+			frameBuffer, movieFn, gainRefToUse, defectMaskToUse,
 			frame0, fc,
 			hotCutoff,
 			nr_omp_threads);
 	}
-	
-	std::vector<std::vector<Image<Complex>>> movie = SpaExtraction::extractMovieStackFS(
-			mdt, muGraph, s,
-			angpix, coords_angpix, movie_angpix, data_angpix,
-			offsets_in, offsets_out, 
-			nr_omp_threads);
-	
-	const int pc = movie.size();
 
-	if (!returnSingleFrame)
-	{
-		#pragma omp parallel for num_threads(nr_omp_threads)
-		for (int p = 0; p < pc; p++)
-		{
-			RFLOAT scale2 = StackHelper::computePower(movie[p], false);
-			
-			for (int f = 0; f < fc; f++)
-			{
-				// NOTE: sqrt(fc) is a legacy scaling factor.
-				// It probably shouldn't be there.
-				//                   --JZ
-				RawImage<Complex>(movie[p][f]) /= s * sqrt(scale2 / fc); 
-			}
-		}
-	}
+	frameBufferKey = key;
+	return frameBuffer;
+}
 
-	return movie;
+void MicrographHandler::prefetchMovie(const MetaDataTable& mdt, int nr_omp_threads)
+{
+	std::string metaFn = getMicrographMetadataFilename(mdt, false);
+	if (metaFn == "") return;
+	Micrograph micrograph = Micrograph(metaFn);
+	MovieLoader::prefetch(micrograph.getMovieFilename(), std::max(1, std::min(nr_omp_threads, 4)));
 }
 
 void MicrographHandler::loadInitialTracks(

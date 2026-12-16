@@ -29,6 +29,7 @@
 
 #include <src/micrograph_model.h>
 #include <src/image.h>
+#include <src/jaz/image/buffered_image.h>
 
 class MicrographHandler
 {
@@ -85,6 +86,29 @@ class MicrographHandler
 		std::vector<std::vector<gravis::d2Vector>>* offsets_out = 0,
 		double data_angpix = -1,
 		int single_frame_relative_index = -1); // if this isn't negative, return a single frame for all particles
+
+	// load the frames firstFrame..lastFrame of a movie (gain corrected, defects filled), as loadMovie does before
+	// extracting the particles; valid until the next movie is loaded
+	const BufferedImage<float>& loadMovieFrames(const MetaDataTable& mdt, int nr_omp_threads);
+
+	// extract all particles from all loaded frames, as loadMovie for single frames does (without its normalisation)
+	std::vector<std::vector<Image<Complex>>> extractParticles(
+		const MetaDataTable& mdt, const BufferedImage<float>& frames, int s, double angpix,
+		const std::vector<std::vector<gravis::d2Vector>>* offsets_in,
+		std::vector<std::vector<gravis::d2Vector>>* offsets_out,
+		double data_angpix, int nr_omp_threads);
+
+	// gain corrected frames frame0 .. frame0 + fc - 1 (defects filled), in frameBuffer
+	const BufferedImage<float>& readFrames(const MetaDataTable& mdt, int frame0, int fc, int nr_omp_threads);
+
+	// the frames of the last movie (reused, so that every movie is not allocated and cleared again)
+	BufferedImage<float> frameBuffer;
+	// which frames frameBuffer holds: loading the same frames of the same movie again (motion estimation, then
+	// frame combination of a micrograph) reuses them. RELION_POLISH_REUSE_FRAMES=0: off.
+	std::string frameBufferKey;
+
+	// starts reading the movie of this micrograph in the background (TIFF movies), see MovieLoader::prefetch
+	void prefetchMovie(const MetaDataTable& mdt, int nr_omp_threads);
 
 	/* Write the initial tracks of particles at 'pos' into 'tracks_out' 
 	   (by interpolating  the polynomial motionCor2 model).

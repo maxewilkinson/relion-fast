@@ -409,8 +409,9 @@ void MotionRefiner::run()
 
 		for (int m = firstTotalMgWithoutFCC; m < mgc; m++)
 		{
-			// TODO: TAKANORI: micrograph handler can cache movie frames to avoid reading movies twice.
-			//                 (if --sbs, don't cache to save memory)
+			// The micrograph handler reuses the frames loaded by the motion estimation for the frame combination
+			// (MicrographHandler::readFrames), and reads the next movie in the background.
+			if (m + 1 < mgc) micrographHandler.prefetchMovie(chosenMdts[m+1], nr_omp_threads);
 
 			if (estimateMotion && motionUnfinished[m])
 			{

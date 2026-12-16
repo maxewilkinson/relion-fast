@@ -24,6 +24,7 @@
 #include "motion_refiner.h"
 
 #include <src/jaz/single_particle/micrograph_handler.h>
+#include <src/jaz/single_particle/movie_loader.h>
 #include <src/jaz/single_particle/obs_model.h>
 #include <src/jaz/single_particle/reference_map.h>
 #include <src/jaz/single_particle/damage_helper.h>
@@ -292,6 +293,9 @@ void MotionEstimator::process(
 		   -- JZ, April 4th 2018 AD
 		*/
 
+		if (g < g_end) micrographHandler->prefetchMovie(mdts[g+1], nr_omp_threads);
+
+		const double t_g0 = omp_get_wtime();
 		try
 		{
 			prepMicrograph(
@@ -311,6 +315,7 @@ void MotionEstimator::process(
 		}
 
 		pctot += pc;
+		const double t_g1 = omp_get_wtime();
 
 		const double sig_vel_px = normalizeSigVel(sig_vel, angpix[ogmg]);
 		const double sig_acc_px = normalizeSigAcc(sig_acc, angpix[ogmg]);
@@ -330,6 +335,7 @@ void MotionEstimator::process(
 			tracks = initialTracks;
 		}
 
+		const double t_g2 = omp_get_wtime();
 		std::string fn_root = MotionRefiner::getOutputFileNameRoot(outPath, mdts[g]);
 
 		bool hasNaNs = false;
@@ -366,6 +372,10 @@ void MotionEstimator::process(
 		}
 		
 		writeTracks(tracks, angpix[ogmg], positions, fn_root, 30.0);
+
+		if (polishTiming())
+			std::cerr << " motion " << g << " (" << pc << " particles): prepare " << t_g1 - t_g0 << " s, optimise "
+			          << t_g2 - t_g1 << " s, FCC+write " << omp_get_wtime() - t_g2 << " s" << std::endl;
 
 		nr_done++;
 
@@ -413,7 +423,9 @@ void MotionEstimator::prepMicrograph(
 				mdt, s[ogmg], angpix[ogmg], fts,
 				positions, myInitialTracks, unregGlob, myGlobComp, 0, 0, -1); // throws exceptions*/
 	
+	const double t_p0 = omp_get_wtime();
 	movie = micrographHandler->loadMovie(mdt, s[ogmg], angpix[ogmg], fts);
+	const double t_p1 = omp_get_wtime();
 	micrographHandler->loadInitialTracks(mdt, angpix[ogmg], positions, myInitialTracks, unregGlob, myGlobComp);
 
 	/*const MetaDataTable &mdt, double angpix,
@@ -442,7 +454,11 @@ void MotionEstimator::prepMicrograph(
 		}
 	}
 
+	const double t_p2 = omp_get_wtime();
 	movieCC = MotionHelper::movieCC(movie, preds, dmgWeight, cc_pad, nr_omp_threads);
+	if (polishTiming())
+		std::cerr << "   prepare: loadMovie " << t_p1 - t_p0 << " s, tracks+predict+whitening " << t_p2 - t_p1
+		          << " s, movieCC " << omp_get_wtime() - t_p2 << " s" << std::endl;
 
 	if (global_init || myInitialTracks.size() == 0)
 	{

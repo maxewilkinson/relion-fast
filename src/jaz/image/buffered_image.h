@@ -15,6 +15,7 @@ class BufferedImage : public RawImage<T>
 		BufferedImage();
 		BufferedImage(size_t xdim, size_t ydim = 1, size_t zdim = 1);
 		BufferedImage(const BufferedImage& vi);
+		BufferedImage(BufferedImage&& vi) noexcept;
 		BufferedImage(const RawImage<T>& vi);
 		BufferedImage(const Image<T>& vi);
 		BufferedImage(std::string filename);
@@ -37,6 +38,7 @@ class BufferedImage : public RawImage<T>
 		RawImage<T> getRef();
 		
 		BufferedImage& operator = (const BufferedImage& other);
+		BufferedImage& operator = (BufferedImage&& other) noexcept;
 };
 
 
@@ -69,6 +71,32 @@ BufferedImage<T>& BufferedImage<T>::operator = (const BufferedImage<T>& other)
 	RawImage<T>::data = &(dataVec[0]);
 
 	return *this;
+}
+
+// Moves (from temporaries, e.g. images returned by value) take over the buffer instead of copying it
+template <class T>
+BufferedImage<T>& BufferedImage<T>::operator = (BufferedImage<T>&& other) noexcept
+{
+	RawImage<T>::operator=(other);
+
+	dataVec = std::move(other.dataVec);
+	RawImage<T>::data = dataVec.data();
+
+	other.xdim = other.ydim = other.zdim = 0;
+	other.data = 0;
+
+	return *this;
+}
+
+template <class T>
+BufferedImage<T>::BufferedImage(BufferedImage<T>&& vi) noexcept
+	:   RawImage<T>(vi),
+	  dataVec(std::move(vi.dataVec))
+{
+	RawImage<T>::data = dataVec.data();
+
+	vi.xdim = vi.ydim = vi.zdim = 0;
+	vi.data = 0;
 }
 
 template <class T>
