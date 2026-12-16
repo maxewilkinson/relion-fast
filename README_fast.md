@@ -238,6 +238,12 @@ Blush on the CPU, cpu partition; memory = peak resident memory of the whole job,
 
 (* on another node type; the other 52-CPU runs ran on the same node.)
 
+With K classes, K+1 MPI processes give every class its own process in the maximization step (Blush,
+reconstruction); more processes only add memory. On 24 CPUs, 3 x 8 is the better choice (5 x 5 is 6% faster but
+needs twice the memory); on 52 CPUs, 5 x 12. Memory grows by about 5-8 GB per MPI worker at box 320 with K=4 (each
+worker holds the K reconstructions at the padded size, plus Blush). Run-to-run variation between nodes of the same
+type is about 15%.
+
 CPU or GPU (20,000 particles on local disk, K=4, Blush, 5 iterations, 18 CPUs and one A40, `relion_refine_fast_mpi`):
 
 | setup | total | per iteration (expectation, maximization) |
@@ -254,13 +260,9 @@ maximization 9-10 s, 12.1 GB). With many particles the expectation step dominate
 cases: more CPUs help more than a GPU (52 CPUs, 5 x 12: 118 s; see the table above).
 
 On the CPU, Blush takes 11-16 s per class and iteration at box 320 on 18-6 cores (mostly the network itself, which
-cannot be made faster without changing its results), and the split into MPI processes and threads hardly matters. RELION runs Blush on
-every GPU it can see (`--gpu -1` is passed when *Use GPU acceleration* is No), so on a GPU node it uses the GPU
-anyway. With K classes, K+1 MPI processes give every
-class its own process in the maximization step (Blush, reconstruction); more processes only add memory. On 24 CPUs,
-3 x 8 is the better choice (5 x 5 is 6% faster but needs twice the memory); on 52 CPUs, 5 x 12. Memory grows by
-about 5-8 GB per MPI worker at box 320 with K=4 (each worker holds the K reconstructions at the padded size, plus
-Blush). Run-to-run variation between nodes of the same type is about 15%.
+cannot be made faster without changing its results), and the split into MPI processes and threads hardly matters.
+RELION runs Blush on every GPU it can see (`--gpu -1` is passed when *Use GPU acceleration* is No), so on a GPU node
+it uses the GPU anyway.
 
 ## Blush in 3D auto-refine
 
