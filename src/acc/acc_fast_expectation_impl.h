@@ -647,6 +647,8 @@ public:
 		if (e != NULL) subset_max_bytes = (size_t)(atof(e) * 1024. * 1024.);
 		e = getenv("RELION_FAST_SUBSET_SHIFTED_MB");
 		if (e != NULL) subset_shifted_max_bytes = (size_t)(atof(e) * 1024. * 1024.);
+		e = getenv("RELION_FAST_DENSE_WORK_MB");
+		if (e != NULL) dense_work_bytes = std::max((size_t)64 << 20, (size_t)(atof(e) * 1024. * 1024.));
 	}
 
 	static bool denseSupported(MlOptimiser *baseMLO)
@@ -734,7 +736,7 @@ public:
 		if (local_mode) nof = 0;
 		size_t perOrient = (size_t)(ldkf + ldp2f) * sizeof(float);
 		size_t bankBytes = (size_t)nof * perOrient;
-		size_t workBytes = (size_t)3 << 30;
+		const size_t workBytes = dense_work_bytes;
 		size_t budget = (size_t)(dense_budget_gb * 1024. * 1024. * 1024.);
 		if (engine_reserve_bytes > 0)
 		{
@@ -1066,6 +1068,19 @@ public:
 		int Bs = std::max(1, (int)std::min((size_t)nd, maxD / ((size_t)nof * ntf * sizeof(float))));
 		// and the shifted images (df_Y, df_Z, df_V), as in the subset route
 		Bs = std::max(1, std::min(Bs, (int)(subset_shifted_max_bytes / std::max((size_t)1, (size_t)3 * ldkf * ntf * sizeof(float)))));
+		// and all buffers of a sub-batch within the work memory that the dense budget plans for (dense_work_bytes;
+		// DevBuf::ensure allocates 1/8 more): shifted images, D, the class-resolved pixel sums AA and XA (with 100
+		// classes in 2D, 1.6 GB each for 1152 particles: out of memory on a shared 46 GB GPU) and, with several
+		// classes and scale correction, G, H and Cw2
+		{
+			const bool mcs = nr_classes > 1 && baseMLO->do_scale_correction;
+			const size_t per = ((size_t)3 * ldkf * ntf                  // df_Y, df_Z, df_V
+			                    + (size_t)nof * ntf * (mcs ? 2 : 1)       // df_D (and df_G)
+			                    + (size_t)2 * nr_classes * npf            // df_AA, df_XA
+			                    + (size_t)nof * (mcs ? 3 : 2)             // df_Amat, df_Wsum (and df_H)
+			                    + (size_t)ldp2f * (mcs ? 2 : 1) + npf + ntf + 2 * nt + 64) * sizeof(float);
+			Bs = std::max(1, std::min(Bs, (int)((dense_work_bytes / 9 * 8) / per)));
+		}
 		int ldo = nof;
 		const float one = 1.f, zero = 0.f;
 		cublasComputeType_t ct = use_tf32 ? CUBLAS_COMPUTE_32F_FAST_TF32 : CUBLAS_COMPUTE_32F;
@@ -1422,6 +1437,8 @@ public:
 	// The shifted images of a sub-batch (three buffers of pixels x fine translations per particle) are at most this
 	// size together (bytes); at full size with many translations, 128 particles needed 7.4 GB (box 320)
 	size_t subset_shifted_max_bytes = (size_t)1536 << 20;
+	// GPU memory for the buffers of one dense sub-batch (densePass), planned for in the dense budget (setupDense)
+	size_t dense_work_bytes = (size_t)3 << 30;
 	long dense_all_max_orient = 150000;
 	// VDAM (--grad): pseudo half-sets (particles part_id%2 into class volumes iclass + half*K) and residual backprojection
 	int dense_halves = 1, dense_half_split = -1, nr_classes_c = 1;
