@@ -28,11 +28,19 @@ if [ ! -x "$python_executable" ]; then
     fi
 fi
 
+# relion_refine_fast sets RELION_FAST_BLUSH_MODE=1: faster Blush for 3D classification (relion_blush_fast.py next to
+# this script: same model and maths, faster input preparation). RELION_FAST_BLUSH=0 runs relion_blush as it is.
+entry="from relion_blush import main; exit(main())"
+script_dir=$(dirname "$(readlink -f "$0")")
+if [ "${RELION_FAST_BLUSH_MODE:-0}" = "1" ] && [ "${RELION_FAST_BLUSH:-1}" != "0" ] && [ -f "$script_dir/relion_blush_fast.py" ]; then
+  entry="import importlib.util as u; s = u.spec_from_file_location('relion_blush_fast', '$script_dir/relion_blush_fast.py'); m = u.module_from_spec(s); s.loader.exec_module(m); exit(m.main())"
+fi
+
 # Run the Python script with forwarded arguments
 if [ -n "$torch_home" ]; then
-  TORCH_HOME="$torch_home" "$python_executable" -c "from relion_blush import main; exit(main())" "$@"
+  TORCH_HOME="$torch_home" "$python_executable" -c "$entry" "$@"
 else
-  "$python_executable" -c "from relion_blush import main; exit(main())" "$@"
+  "$python_executable" -c "$entry" "$@"
 fi
 
 # Check the return status of the python command

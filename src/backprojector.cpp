@@ -25,6 +25,224 @@
  */
 
 #include "src/backprojector.h"
+#include <fcntl.h>
+#include <unistd.h>
+#include <ctime>
+#include <csignal>
+#include <mutex>
+#include <spawn.h>
+#include <sys/wait.h>
+
+extern char **environ;
+
+// relion_refine_fast: one relion_python_blush process per RELION process, kept for the whole run
+// (RELION_FAST_BLUSH_SERVER=1, see scripts/blush_fast.py), instead of one per class: python, torch and the model are
+// loaded once (3-4 s per class). Returns false if the process cannot be used (then the caller runs one per class).
+static bool fastBlushServerCall(const std::string &args, std::string &result)
+{
+	static std::mutex mtx;
+	static pid_t pid = -1;
+	static int fd_req = -1;
+	static FILE *f_resp = NULL;
+	static bool failed = false;
+	const char *end_mark = "__relion_fast_blush_end__";
+	std::lock_guard<std::mutex> lock(mtx);
+	if (failed) return false;
+
+	auto stop = [&]()
+	{
+		if (fd_req >= 0) close(fd_req);
+		if (f_resp != NULL) fclose(f_resp);
+		fd_req = -1; f_resp = NULL;
+		if (pid > 0) waitpid(pid, NULL, 0);
+		pid = -1;
+		failed = true;
+	};
+
+	if (pid < 0)
+	{
+		int req[2], resp[2];
+		if (pipe(req) != 0) { failed = true; return false; }
+		if (pipe(resp) != 0) { close(req[0]); close(req[1]); failed = true; return false; }
+		// keep all four ends above 9 and close-on-exec (the child gets copies as its fd 0 and 3)
+		int fds[4] = {req[0], req[1], resp[0], resp[1]};
+		for (int i = 0; i < 4; i++)
+		{
+			int nfd = fcntl(fds[i], F_DUPFD_CLOEXEC, 10);
+			close(fds[i]);
+			fds[i] = nfd;
+		}
+		posix_spawn_file_actions_t fa;
+		posix_spawn_file_actions_init(&fa);
+		posix_spawn_file_actions_adddup2(&fa, fds[0], 0);
+		posix_spawn_file_actions_adddup2(&fa, fds[3], 3);
+		std::vector<std::string> env_s;
+		for (char **e = environ; *e != NULL; e++)
+			if (strncmp(*e, "RELION_FAST_BLUSH_SERVER=", 25) != 0) env_s.push_back(*e);
+		env_s.push_back("RELION_FAST_BLUSH_SERVER=1");
+		std::vector<char *> envp;
+		for (size_t i = 0; i < env_s.size(); i++) envp.push_back(&env_s[i][0]);
+		envp.push_back(NULL);
+		char prog[] = "relion_python_blush";
+		char *argv[] = {prog, NULL};
+		int rc = posix_spawnp(&pid, prog, &fa, NULL, argv, &envp[0]);
+		posix_spawn_file_actions_destroy(&fa);
+		close(fds[0]);
+		close(fds[3]);
+		if (rc != 0)
+		{
+			close(fds[1]); close(fds[2]);
+			pid = -1;
+			failed = true;
+			return false;
+		}
+		fd_req = fds[1];
+		f_resp = fdopen(fds[2], "r");
+	}
+
+	// send the request (a closed pipe gives EPIPE instead of SIGPIPE: block the signal in this thread meanwhile)
+	std::string line = args + "\n";
+	sigset_t sp, old;
+	sigemptyset(&sp);
+	sigaddset(&sp, SIGPIPE);
+	pthread_sigmask(SIG_BLOCK, &sp, &old);
+	bool ok = true;
+	for (size_t done = 0; ok && done < line.size(); )
+	{
+		ssize_t n = write(fd_req, line.data() + done, line.size() - done);
+		if (n < 0 && errno == EINTR) continue;
+		if (n <= 0) ok = false;
+		else done += n;
+	}
+	if (!ok)
+	{
+		struct timespec zero = {0, 0};
+		sigtimedwait(&sp, NULL, &zero); // discard the pending SIGPIPE
+	}
+	pthread_sigmask(SIG_SETMASK, &old, NULL);
+	if (!ok) { stop(); return false; }
+
+	// read the reply up to the end mark
+	result.clear();
+	char buffer[4096];
+	while (true)
+	{
+		if (fgets(buffer, sizeof(buffer), f_resp) == NULL) { stop(); return false; }
+		std::string l(buffer);
+		if (l.compare(0, strlen(end_mark), end_mark) == 0) break;
+		result += l;
+	}
+	return true;
+}
+
+bool BackProjector::fast_sparse_external = false;
+bool BackProjector::fast_blush_persist = false;
+
+// relion_refine_fast: writes the padded (n x n x (n/2+1)) FFTW-ordered Fourier-space array that externalReconstruct
+// writes (decenter, then windowFourierTransform to n; float32 MRC with the same header and statistics as
+// Image::write), but only the rows that can contain data: the rest of the file is left as a hole and reads as zeros.
+// value(kp, ip, jp) gives the element at logical coordinates (kp, ip, jp), nonzero(kp, ip, jp) whether it is set
+// (otherwise it is zero), jmax(kp, ip) the last x that can be set in that row (-1: none).
+template<typename VAL, typename NZ, typename JM>
+static void fastWriteSparseFourierMRC(const FileName &fn, long n, VAL value, NZ nonzero, JM jmax)
+{
+	const long nx = n / 2 + 1, ny = n, nz = n;
+	const long ntot = nx * ny * nz;
+	auto logical = [n, nx](long k) { return (k < nx) ? k : k - n; };
+
+	// Statistics in memory order, as MultidimArray::computeMin/Max/Avg/Stddev (zeros do not change the sums)
+	double sum = 0., sum2 = 0., minval = 0., maxval = 0.;
+	long nset = 0;
+	bool first = true;
+	for (long k = 0; k < nz; k++)
+	for (long i = 0; i < ny; i++)
+	{
+		const long kp = logical(k), ip = logical(i), jm = jmax(kp, ip);
+		for (long j = 0; j <= jm; j++)
+		{
+			if (!nonzero(kp, ip, j)) continue;
+			const double v = value(kp, ip, j);
+			sum += v;
+			sum2 += v * v;
+			if (first) { minval = maxval = v; first = false; }
+			else { if (v < minval) minval = v; if (v > maxval) maxval = v; }
+			nset++;
+		}
+	}
+	const double element0 = nonzero(0, 0, 0) ? value(0, 0, 0) : 0.;
+	if (first) minval = maxval = element0;
+	if (nset < ntot) { minval = XMIPP_MIN(minval, 0.); maxval = XMIPP_MAX(maxval, 0.); }
+	const double avg = sum / ntot;
+	double stddev = 0.;
+	if (ntot > 1)
+	{
+		stddev = sum2 / ntot - avg * avg;
+		stddev *= ntot / (ntot - 1); // (integer division, as in MultidimArray::computeStddev)
+		stddev = sqrt(ABS(stddev));
+	}
+
+	Image<RFLOAT>::MRChead h;
+	memset(&h, 0, sizeof(h));
+	strncpy(h.map, "MAP ", 4);
+	h.machst[0] = 68;
+	h.machst[1] = 65;
+	h.nx = nx; h.ny = ny; h.nz = nz;
+	h.ispg = (nz > 1) ? 1 : 0;
+	h.mode = 2;
+	h.mx = nx; h.my = ny; h.mz = nz;
+	h.mapc = 1; h.mapr = 2; h.maps = 3;
+	h.a = nx; h.b = ny; h.c = nz;
+	h.alpha = h.beta = h.gamma = 90.f;
+	h.amin = (float)minval; h.amax = (float)maxval; h.amean = (float)avg; h.arms = (float)stddev;
+	h.nsymbt = 0;
+	h.nlabl = 1;
+	char label[80] = "Relion ";
+#ifdef PACKAGE_VERSION
+	strcat(label, PACKAGE_VERSION);
+#endif
+	strcat(label, "   ");
+	time_t rawtime;
+	time(&rawtime);
+	struct tm *timeinfo = localtime(&rawtime);
+	strftime(label + strlen(label), 80 - strlen(label), "%d-%b-%y  %R:%S", timeinfo);
+	strncpy(h.labels, label, 80);
+
+	int fd = open(fn.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0666);
+	if (fd < 0) REPORT_ERROR("BackProjector::externalReconstruct: cannot write " + fn);
+	bool ok = (write(fd, &h, 1024) == 1024) && (ftruncate(fd, 1024 + ntot * (off_t)sizeof(float)) == 0);
+	// Write the runs of consecutive rows (within a plane) that can contain data, one pwrite per run
+	std::vector<float> buf;
+	for (long k = 0; k < nz && ok; k++)
+	{
+		const long kp = logical(k);
+		long i = 0;
+		while (i < ny && ok)
+		{
+			if (jmax(kp, logical(i)) < 0) { i++; continue; }
+			long i1 = i;
+			while (i1 < ny && jmax(kp, logical(i1)) >= 0) i1++;
+			buf.assign((size_t)(i1 - i) * nx, 0.f);
+			for (long ii = i; ii < i1; ii++)
+			{
+				const long ip = logical(ii), jm = jmax(kp, ip);
+				float *row = &buf[(size_t)(ii - i) * nx];
+				for (long j = 0; j <= jm; j++)
+					if (nonzero(kp, ip, j)) row[j] = (float)value(kp, ip, j);
+			}
+			const size_t bytes = buf.size() * sizeof(float);
+			const off_t off = 1024 + ((off_t)k * ny + i) * nx * (off_t)sizeof(float);
+			size_t done = 0;
+			while (done < bytes && ok)
+			{
+				ssize_t w = pwrite(fd, (char *)buf.data() + done, bytes - done, off + done);
+				if (w <= 0) ok = false; else done += w;
+			}
+			i = i1;
+		}
+	}
+	if (close(fd) != 0) ok = false;
+	if (!ok) REPORT_ERROR("BackProjector::externalReconstruct: error writing " + fn);
+}
 
 #ifdef TIMING
 	#define RCTIC(timer,label) (timer.tic(label))
@@ -1227,6 +1445,38 @@ void BackProjector::externalReconstruct(MultidimArray<RFLOAT> &vol_out,
 	const int max_r2 = ROUND(r_max * padding_factor) * ROUND(r_max * padding_factor);
 	int padoridim = ROUND(padding_factor * ori_size);
 
+	Image<RFLOAT> Iweight;
+	const char *env_sparse = getenv("RELION_FAST_SPARSE_EXTERNAL");
+	if (fast_sparse_external && ref_dim == 3 && (env_sparse == NULL || atoi(env_sparse) != 0))
+	{
+		// relion_refine_fast: the same files as below, writing only the rows that can contain data (see above)
+		const long hs = pad_size / 2 + 1, hn = padoridim / 2 + 1;
+		const bool windowed = (hn > hs); // windowFourierTransform: pad the decentered array (else: crop it)
+		const long rw2 = (hs - 1) * (hs - 1);
+		const long rmax2 = windowed ? XMIPP_MIN((long)max_r2, rw2) : (long)max_r2;
+		auto nonzero = [&](long kp, long ip, long jp) -> bool
+		{
+			const long r2 = kp * kp + ip * ip + jp * jp;
+			if (r2 > max_r2) return false; // decenter
+			if (!windowed) return true;
+			// windowFourierTransform copies the elements of the decentered (pad_size) array within its radius
+			return (kp >= -(pad_size - hs) && kp <= hs - 1 && ip >= -(pad_size - hs) && ip <= hs - 1 && jp <= hs - 1 && r2 <= rw2);
+		};
+		auto jmax = [&](long kp, long ip) -> long
+		{
+			const long rest = rmax2 - kp * kp - ip * ip;
+			if (rest < 0) return -1;
+			return XMIPP_MIN((long)floor(sqrt((double)rest)), XMIPP_MIN(hn - 1, (long)XSIZE(data) - 1));
+		};
+		fastWriteSparseFourierMRC(fn_out+"_external_reconstruct_data_real.mrc", padoridim,
+			[&](long kp, long ip, long jp) { return (double)A3D_ELEM(data, kp, ip, jp).real; }, nonzero, jmax);
+		fastWriteSparseFourierMRC(fn_out+"_external_reconstruct_data_imag.mrc", padoridim,
+			[&](long kp, long ip, long jp) { return (double)A3D_ELEM(data, kp, ip, jp).imag; }, nonzero, jmax);
+		fastWriteSparseFourierMRC(fn_out+"_external_reconstruct_weight.mrc", padoridim,
+			[&](long kp, long ip, long jp) { return (double)A3D_ELEM(weight, kp, ip, jp); }, nonzero, jmax);
+	}
+	else
+	{
 	// Write out data array
 	Image<Complex> Idata;
 	if (ref_dim == 2) Idata().resize(pad_size, pad_size/2+1);
@@ -1237,13 +1487,13 @@ void BackProjector::externalReconstruct(MultidimArray<RFLOAT> &vol_out,
 	Idata.clear();
 
 	// Write out weight array
-	Image<RFLOAT> Iweight;
 	if (ref_dim == 2) Iweight().resize(pad_size, pad_size/2+1);
 	else Iweight().resize(pad_size, pad_size, pad_size/2+1);
 	Projector::decenter(weight, Iweight(), max_r2);
 	windowFourierTransform(Iweight(), padoridim);
 	Iweight.write(fn_out+"_external_reconstruct_weight.mrc");
 	Iweight.clear();
+	}
 
 	// Write out STAR file for input to external reconstruction program
 	MetaDataTable MDlist, MDtau;
@@ -1289,13 +1539,31 @@ void BackProjector::externalReconstruct(MultidimArray<RFLOAT> &vol_out,
 
         // The typical command will look something like this:
         // relion_python_blush Refine3D/job024/run_it006_half2_class001_external_reconstruct.star  -m v1.0 --gpu 1
-        
+
+		// relion_refine_fast: one Blush process for all calls (RELION_FAST_BLUSH_PERSIST=0: one per call). Only when
+		// the fast GPU engine is not used: its share of the GPU memory assumes that nothing else stays on the GPU.
+		const char *e_mode = getenv("RELION_FAST_BLUSH_MODE"), *e_on = getenv("RELION_FAST_BLUSH"),
+		           *e_persist = getenv("RELION_FAST_BLUSH_PERSIST");
+		std::string result;
+		if (fast_sparse_external && fast_blush_persist && e_mode != NULL && std::string(e_mode) == "1" &&
+		    !(e_on != NULL && std::string(e_on) == "0") && !(e_persist != NULL && std::string(e_persist) == "0") &&
+		    fastBlushServerCall(fn_star + " " + blush_args, result))
+		{
+			if (trim2(result) != "success")
+			{
+				std::cerr << std::endl << "Something went wrong in the external Python call..." << std::endl;
+				std::cerr << "Command: " << cmd << " (in the relion_python_blush process of relion_refine_fast)" << std::endl;
+				std::cerr << result << std::endl;
+				exit(1);
+			}
+		}
+		else
+		{
 		FILE* pipe = popen(cmd.c_str(), "r");
 		if (!pipe)
 			throw std::runtime_error("Failed to dispatch command: " + cmd);
 
 		char buffer[128];
-		std::string result;
 
 		// read till end of process
 		while (!feof(pipe))
@@ -1310,6 +1578,7 @@ void BackProjector::externalReconstruct(MultidimArray<RFLOAT> &vol_out,
 			std::cerr << "Command: " << cmd << std::endl;
 			std::cerr << result << std::endl;
 			exit(1);
+		}
 		}
 	}
 	else

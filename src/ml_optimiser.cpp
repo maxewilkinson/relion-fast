@@ -2123,6 +2123,17 @@ void MlOptimiser::initialiseGeneral(int rank)
     else
         blush_args = blush_args + " --gpu -1 ";
 
+    // relion_refine_fast: faster Blush for 3D classification (scripts/blush_fast.py, which relion_python_blush runs
+    // when RELION_FAST_BLUSH_MODE=1), using this process's threads. RELION_FAST_BLUSH=0 runs relion_blush as it is.
+    if (fast_mode && do_blush)
+    {
+        setenv("RELION_FAST_BLUSH_MODE", "1", 1);
+        BackProjector::fast_sparse_external = true;
+        BackProjector::fast_blush_persist = (do_skip_align || do_skip_rotate || !do_gpu);
+        if (getenv("RELION_FAST_BLUSH_THREADS") == NULL)
+            setenv("RELION_FAST_BLUSH_THREADS", integerToString(XMIPP_MAX(1, nr_threads)).c_str(), 1);
+    }
+
     if (do_skip_align || do_skip_rotate)
     {
         do_gpu = false;
@@ -2565,6 +2576,11 @@ void MlOptimiser::initialiseGeneral(int rank)
         long int fast_batch = (fb == NULL) ? 2048 : textToInteger(fb);
         if (nr_pool < fast_batch)
             nr_pool = fast_batch;
+        // Keep FFTW's planner (and the per-thread plans of the expectation step) when reconstructions clean up
+        relion_fftw_skip_cleanup = true;
+        // Threaded CPU loops when making the projector maps (RELION_FAST_MAP_THREADS=0: off)
+        const char *env_mt = getenv("RELION_FAST_MAP_THREADS");
+        Projector::fast_cpu_threads = (env_mt == NULL || atoi(env_mt) != 0);
         if (verb > 0)
             std::cout << " relion_refine_fast: using the optimised (batched) code paths; particle batch size = " << nr_pool << std::endl;
     }
@@ -3621,6 +3637,23 @@ void MlOptimiser::fastReconstruct(BackProjector &bp, MultidimArray<RFLOAT> &vol_
 	bp.reconstruct(vol_out, max_iter_preweight, do_map, tau2, tau2_fudge, normalise, minres_map, false);
 }
 
+void MlOptimiser::fastFftwThreads(bool on)
+{
+#if defined(RELION_FAST_FFTW_THREADS) && !defined(MKLFFT)
+	if (!fast_mode || fast_fftw_threads_fixed || nr_threads <= 1) return;
+	static int state = -1; // -1: not initialised, 0: unavailable, 1: initialised
+	if (state < 0)
+	{
+		const char *e = getenv("RELION_FAST_FFTW_THREADS");
+		state = (e != NULL && atoi(e) == 0) ? 0 : (fftw_init_threads() != 0 ? 1 : 0);
+		if (state == 1)
+			relion_fftw_skip_cleanup = true; // keep the threaded planner (see fftw.h)
+	}
+	if (state == 1)
+		fftw_plan_with_nthreads(on ? nr_threads : 1);
+#endif
+}
+
 size_t MlOptimiser::fastGpuReserveBytes(size_t free_bytes)
 {
     // relion_refine_fast does most of the expectation-step work in its own engine; RELION's custom
@@ -4131,7 +4164,10 @@ void MlOptimiser::expectationSetup()
     // Initialise Projectors and fill vector with power_spectra for all classes
     MultidimArray<RFLOAT> *my_fourier_mask = (XSIZE(helical_fourier_mask) > 0) ? &helical_fourier_mask : NULL;
     auto fx_tm0 = std::chrono::steady_clock::now();
-    mymodel.setFourierTransformMaps(!fix_tau, nr_threads, strict_lowres_exp, my_fourier_mask);
+    {
+        FastFftwThreadsScope fftw_threads(this); // fast mode: threaded FFTs of the padded references
+        mymodel.setFourierTransformMaps(!fix_tau, nr_threads, strict_lowres_exp, my_fourier_mask);
+    }
     auto fx_tm1 = std::chrono::steady_clock::now();
 
     // Initialise all weighted sums to zero
@@ -4421,6 +4457,7 @@ void MlOptimiser::expectationSomeParticles(long int my_first_part_id, long int m
 
     if (fast_read)
     {
+        double fast_r0 = omp_get_wtime();
         // relion_refine_fast: read the images of this batch with all threads (same result as the serial loop above)
         long int nr_imgs = my_last_part_id - my_first_part_id + 1;
         exp_imgs.clear();
@@ -4465,6 +4502,7 @@ void MlOptimiser::expectationSomeParticles(long int my_first_part_id, long int m
             }
         }
         if (read_err != NULL) throw *read_err;
+        fast_read_seconds += omp_get_wtime() - fast_r0;
     }
 
 
@@ -4502,11 +4540,23 @@ void MlOptimiser::expectationSomeParticles(long int my_first_part_id, long int m
     {
         // GPU and traditional CPU case - use RELION's built-in task manager to
         // process multiple particles at once
+        double fast_p0 = fast_mode ? omp_get_wtime() : 0.;
         exp_ipart_ThreadTaskDistributor->resize(my_last_part_id - my_first_part_id + 1, 1);
         exp_ipart_ThreadTaskDistributor->reset();
-        #pragma omp parallel for num_threads(nr_threads)
-        for (int thread_id = 0; thread_id < nr_threads; thread_id++)
+        // relion_refine_fast: the CPU code (no per-thread GPU objects) may use the leader's threads too (see .h)
+        int nthr_e = nr_threads;
+        if (fast_mode && !do_gpu && !do_sycl && fast_cpu_expectation_threads > nr_threads)
+        {
+            nthr_e = fast_cpu_expectation_threads;
+            if (!fast_cpu_threads_reported && fast_verb > 0)
+                std::cout << " relion_refine_fast: the MPI followers use " << nthr_e << " threads each for the CPU expectation step"
+                          << " (the leader's threads are given to them; RELION_FAST_FOLLOWER_THREADS=0: use --j)" << std::endl;
+            fast_cpu_threads_reported = true;
+        }
+        #pragma omp parallel for num_threads(nthr_e)
+        for (int thread_id = 0; thread_id < nthr_e; thread_id++)
             globalThreadExpectationSomeParticles(this, thread_id);
+        if (fast_mode) fast_particle_seconds += omp_get_wtime() - fast_p0;
     }
 #ifdef ALTCPU
     else
@@ -4707,10 +4757,17 @@ void MlOptimiser::expectationOneParticle(long int part_id_sorted, int thread_id)
             timer.tic(TIMING_ESP_FT);
         }
 #endif
+        double fast_st0 = fast_stage_timing ? omp_get_wtime() : 0.;
         getFourierTransformsAndCtfs(part_id, ibody, metadata_offset, exp_Fimg, exp_Fimg_nomask, exp_Fctf,
                 exp_old_offset, exp_prior, exp_power_imgs, exp_highres_Xi2_img,
                 exp_pointer_dir_nonzeroprior, exp_pointer_psi_nonzeroprior,
                 exp_directions_prior, exp_psi_prior, exp_STMulti);
+        if (fast_stage_timing)
+        {
+            double dt = omp_get_wtime() - fast_st0;
+            #pragma omp atomic
+            fast_stage_seconds[0] += dt;
+        }
 
 #ifdef TIMING
         if (part_id_sorted == exp_my_first_part_id)
@@ -4785,12 +4842,14 @@ void MlOptimiser::expectationOneParticle(long int part_id_sorted, int thread_id)
 #endif
 
             // Calculate the squared difference terms inside the Gaussian kernel for all hidden variables
+            double fast_st1 = fast_stage_timing ? omp_get_wtime() : 0.;
             getAllSquaredDifferences(part_id, ibody, exp_ipass, exp_current_oversampling,
                     metadata_offset, exp_idir_min, exp_idir_max, exp_ipsi_min, exp_ipsi_max,
                     exp_itrans_min, exp_itrans_max, exp_iclass_min, exp_iclass_max, exp_min_diff2, exp_highres_Xi2_img,
                     exp_Fimg, exp_Fctf, exp_old_offset, exp_Mweight, exp_Mcoarse_significant,
                     exp_pointer_dir_nonzeroprior, exp_pointer_psi_nonzeroprior, exp_directions_prior, exp_psi_prior,
                     exp_local_Fimgs_shifted, exp_local_Minvsigma2, exp_local_Fctf, exp_local_sqrtXi2, exp_STMulti);
+            double fast_st2 = fast_stage_timing ? omp_get_wtime() : 0.;
 
 
 #ifdef DEBUG_ESP_MEM
@@ -4811,6 +4870,14 @@ void MlOptimiser::expectationOneParticle(long int part_id_sorted, int thread_id)
                     exp_Mweight, exp_Mcoarse_significant, exp_significant_weight,
                     exp_sum_weight, exp_old_offset, exp_prior, exp_min_diff2,
                     exp_pointer_dir_nonzeroprior, exp_pointer_psi_nonzeroprior, exp_directions_prior, exp_psi_prior);
+            if (fast_stage_timing)
+            {
+                double dt1 = fast_st2 - fast_st1, dt2 = omp_get_wtime() - fast_st2;
+                #pragma omp atomic
+                fast_stage_seconds[1] += dt1;
+                #pragma omp atomic
+                fast_stage_seconds[2] += dt2;
+            }
 
 #ifdef DEBUG_ESP_MEM
         if (thread_id==0)
@@ -4893,6 +4960,7 @@ void MlOptimiser::expectationOneParticle(long int part_id_sorted, int thread_id)
         #pragma omp barrier
 #endif
 
+        double fast_st3 = fast_stage_timing ? omp_get_wtime() : 0.;
         storeWeightedSums(part_id, ibody, exp_current_oversampling, metadata_offset,
                 exp_idir_min, exp_idir_max, exp_ipsi_min, exp_ipsi_max,
                 exp_itrans_min, exp_itrans_max, exp_iclass_min, exp_iclass_max,
@@ -4902,6 +4970,12 @@ void MlOptimiser::expectationOneParticle(long int part_id_sorted, int thread_id)
                 exp_pointer_dir_nonzeroprior, exp_pointer_psi_nonzeroprior, exp_directions_prior, exp_psi_prior,
                 exp_local_Fimgs_shifted, exp_local_Fimgs_shifted_nomask, exp_local_Minvsigma2, exp_local_Fctf,
                 exp_local_sqrtXi2, exp_STMulti);
+        if (fast_stage_timing)
+        {
+            double dt = omp_get_wtime() - fast_st3;
+            #pragma omp atomic
+            fast_stage_seconds[3] += dt;
+        }
 
 #ifdef RELION_TESTING
 //		std::string mode;
@@ -5156,6 +5230,7 @@ bool MlOptimiser::setAverageCTF2(MultidimArray<RFLOAT> &avgctf2)
 
 void MlOptimiser::maximization()
 {
+    FastFftwThreadsScope fftw_threads(this); // fast mode: threaded FFTs of the reconstructions
     int skip_class(-1);
     if (do_grad)
         skip_class = maximizationGradientParameters();
@@ -6073,6 +6148,229 @@ void MlOptimiser::updateImageSizeAndResolutionPointers()
 }
 
 
+// relion_refine_fast: selfTranslate(img, offset, DONT_WRAP) for whole-pixel offsets (the rounded old offsets), with
+// the same arithmetic as applyGeometry (whose bilinear interpolation then has weights 1 and 0), but without its general
+// set-up per pixel. Returns false, without changing img, if the offset is not a whole number of pixels.
+static bool fastSelfTranslateWhole2D(MultidimArray<RFLOAT> &img, const Matrix1D<RFLOAT> &offset)
+{
+    if (img.getDim() != 2 || VEC_XSIZE(offset) != 2) return false;
+    Matrix2D<RFLOAT> A;
+    translation2DMatrix(offset, A);
+    if (A.isIdentity()) return true; // applyGeometry copies the input
+    const Matrix2D<RFLOAT> Ai = A.inv(); // as in applyGeometry (exact for a translation)
+    const RFLOAT a02 = MAT_ELEM(Ai, 0, 2), a12 = MAT_ELEM(Ai, 1, 2);
+    if (MAT_ELEM(Ai, 0, 0) != 1. || MAT_ELEM(Ai, 1, 1) != 1. || MAT_ELEM(Ai, 0, 1) != 0. || MAT_ELEM(Ai, 1, 0) != 0. ||
+        a02 != floor(a02) || a12 != floor(a12) || ABS(a02) > 1e6 || ABS(a12) > 1e6)
+        return false;
+    static thread_local MultidimArray<RFLOAT> aux;
+    aux = img;
+    const long Xdim = XSIZE(aux), Ydim = YSIZE(aux);
+    const long cen_x = XSIZE(img) / 2, cen_y = YSIZE(img) / 2, cen_xp = Xdim / 2, cen_yp = Ydim / 2;
+    const long minxp = -cen_xp, minyp = -cen_yp, maxxp = Xdim - cen_xp - 1, maxyp = Ydim - cen_yp - 1;
+    const long sx = (long)a02, sy = (long)a12;
+    for (long i = 0; i < YSIZE(img); i++)
+    {
+        RFLOAT *out = &DIRECT_A2D_ELEM(img, i, 0);
+        const long yp = i - cen_y + sy;
+        if (yp < minyp || yp > maxyp)
+        {
+            for (long j = 0; j < XSIZE(img); j++) out[j] = 0.;
+            continue;
+        }
+        const long n1 = yp + cen_yp;
+        const bool has_n2 = (n1 + 1 < Ydim);
+        const RFLOAT *r1 = &DIRECT_A2D_ELEM(aux, n1, 0);
+        const RFLOAT *r2 = has_n2 ? &DIRECT_A2D_ELEM(aux, n1 + 1, 0) : r1;
+        for (long j = 0; j < XSIZE(img); j++)
+        {
+            const long xp = j - cen_x + sx;
+            if (xp < minxp || xp > maxxp)
+            {
+                out[j] = 0.;
+                continue;
+            }
+            const long m1 = xp + cen_xp;
+            const bool has_m2 = (m1 + 1 < Xdim);
+            // applyGeometry: (1-wy)(1-wx) v11 + (1-wy) wx v12 + wy (1-wx) v21 + wy wx v22, with wx = wy = 0
+            RFLOAT tmp = r1[m1];
+            if (has_m2) tmp += 0. * r1[m1 + 1];
+            if (has_n2)
+            {
+                tmp += 0. * r2[m1];
+                if (has_m2) tmp += 0. * r2[m1 + 1];
+            }
+            out[j] = tmp;
+        }
+    }
+    return true;
+}
+
+// relion_refine_fast: out = selfTranslate(src * scale, offset, DONT_WRAP) (scale only if do_scale) for whole-pixel
+// offsets, in one pass from src, with the same arithmetic as the multiplication followed by applyGeometry (see above).
+// Returns false, without changing out, if the offset is not a whole number of pixels.
+static bool fastTranslateWholeScaled2D(const MultidimArray<RFLOAT> &src, bool do_scale, RFLOAT scale,
+                                       const Matrix1D<RFLOAT> &offset, MultidimArray<RFLOAT> &out)
+{
+    if (src.getDim() != 2 || VEC_XSIZE(offset) != 2) return false;
+    Matrix2D<RFLOAT> A;
+    translation2DMatrix(offset, A);
+    const bool identity = A.isIdentity();
+    long sx = 0, sy = 0;
+    if (!identity)
+    {
+        const Matrix2D<RFLOAT> Ai = A.inv();
+        const RFLOAT a02 = MAT_ELEM(Ai, 0, 2), a12 = MAT_ELEM(Ai, 1, 2);
+        if (MAT_ELEM(Ai, 0, 0) != 1. || MAT_ELEM(Ai, 1, 1) != 1. || MAT_ELEM(Ai, 0, 1) != 0. || MAT_ELEM(Ai, 1, 0) != 0. ||
+            a02 != floor(a02) || a12 != floor(a12) || ABS(a02) > 1e6 || ABS(a12) > 1e6)
+            return false;
+        sx = (long)a02;
+        sy = (long)a12;
+    }
+    if (!out.sameShape(src)) out.resize(src);
+    out.setXmippOrigin();
+    const long Xdim = XSIZE(src), Ydim = YSIZE(src);
+    if (identity)
+    {
+        // applyGeometry copies the input
+        const RFLOAT *ps = MULTIDIM_ARRAY(src);
+        RFLOAT *po = MULTIDIM_ARRAY(out);
+        const long n = MULTIDIM_SIZE(src);
+        if (do_scale) for (long m = 0; m < n; m++) po[m] = ps[m] * scale;
+        else memcpy(po, ps, n * sizeof(RFLOAT));
+        return true;
+    }
+    const long cen = Xdim / 2, cen_y = Ydim / 2;
+    const long minxp = -cen, minyp = -cen_y, maxxp = Xdim - cen - 1, maxyp = Ydim - cen_y - 1;
+    for (long i = 0; i < Ydim; i++)
+    {
+        RFLOAT *po = &DIRECT_A2D_ELEM(out, i, 0);
+        const long yp = i - cen_y + sy;
+        if (yp < minyp || yp > maxyp)
+        {
+            for (long j = 0; j < Xdim; j++) po[j] = 0.;
+            continue;
+        }
+        const long n1 = yp + cen_y;
+        const bool has_n2 = (n1 + 1 < Ydim);
+        const RFLOAT *r1 = &DIRECT_A2D_ELEM(src, n1, 0);
+        const RFLOAT *r2 = has_n2 ? &DIRECT_A2D_ELEM(src, n1 + 1, 0) : r1;
+        // the same arithmetic per pixel as below, without branches in the inner loops (so that they vectorise):
+        // pixels j in [jlo, jhi] are inside, and those up to jm2 also have a right-hand neighbour (has_m2)
+        const long jlo = XMIPP_MAX(0L, minxp + cen - sx), jhi = XMIPP_MIN(Xdim - 1, maxxp + cen - sx);
+        const long jm2 = XMIPP_MIN(jhi, Xdim - 2 - sx);
+        for (long j = 0; j < XMIPP_MIN(jlo, Xdim); j++) po[j] = 0.;
+        for (long j = XMIPP_MAX(jhi + 1, 0L); j < Xdim; j++) po[j] = 0.;
+        const RFLOAT *a = r1 + sx, *b = r2 + sx;
+        if (do_scale && has_n2)
+            for (long j = jlo; j <= jm2; j++)
+            {
+                RFLOAT tmp = a[j] * scale;
+                tmp += 0. * (a[j + 1] * scale);
+                tmp += 0. * (b[j] * scale);
+                tmp += 0. * (b[j + 1] * scale);
+                po[j] = tmp;
+            }
+        else if (do_scale)
+            for (long j = jlo; j <= jm2; j++)
+            {
+                RFLOAT tmp = a[j] * scale;
+                tmp += 0. * (a[j + 1] * scale);
+                po[j] = tmp;
+            }
+        else if (has_n2)
+            for (long j = jlo; j <= jm2; j++)
+            {
+                RFLOAT tmp = a[j];
+                tmp += 0. * a[j + 1];
+                tmp += 0. * b[j];
+                tmp += 0. * b[j + 1];
+                po[j] = tmp;
+            }
+        else
+            for (long j = jlo; j <= jm2; j++)
+            {
+                RFLOAT tmp = a[j];
+                tmp += 0. * a[j + 1];
+                po[j] = tmp;
+            }
+        for (long j = XMIPP_MAX(jlo, jm2 + 1); j <= jhi; j++)
+        {
+            const long m1 = j + sx; // no right-hand neighbour
+            RFLOAT tmp, v;
+            v = r1[m1]; if (do_scale) v = v * scale;
+            tmp = v;
+            if (has_n2) { v = r2[m1]; if (do_scale) v = v * scale; tmp += 0. * v; }
+            po[j] = tmp;
+        }
+    }
+    return true;
+}
+
+// relion_refine_fast: softMaskOutsideMap(vol, radius, cosine_width) without a noise image, with the radii and
+// raised-cosine weights of the pixels outside the radius computed once per thread (same values, same order of sums)
+static void fastSoftMaskOutsideMap(MultidimArray<RFLOAT> &vol, RFLOAT radius, RFLOAT cosine_width)
+{
+    struct Cache
+    {
+        long xdim = -1, ydim = -1, zdim = -1, xinit = 0, yinit = 0, zinit = 0;
+        RFLOAT radius = 0., width = 0., sum = 0.;
+        std::vector<long> idx;   // pixels outside the radius, in memory order
+        std::vector<RFLOAT> rc;  // their raised-cosine weight (edge), or -1 (background)
+    };
+    static thread_local Cache c;
+    vol.setXmippOrigin();
+    if (radius < 0)
+        radius = (RFLOAT)XSIZE(vol)/2.;
+    const RFLOAT radius_p = radius + cosine_width;
+    if (c.xdim != XSIZE(vol) || c.ydim != YSIZE(vol) || c.zdim != ZSIZE(vol) || c.xinit != STARTINGX(vol) ||
+        c.yinit != STARTINGY(vol) || c.zinit != STARTINGZ(vol) || c.radius != radius || c.width != cosine_width)
+    {
+        c.xdim = XSIZE(vol); c.ydim = YSIZE(vol); c.zdim = ZSIZE(vol);
+        c.xinit = STARTINGX(vol); c.yinit = STARTINGY(vol); c.zinit = STARTINGZ(vol);
+        c.radius = radius; c.width = cosine_width;
+        c.idx.clear(); c.rc.clear(); c.sum = 0.;
+        long n = 0;
+        FOR_ALL_ELEMENTS_IN_ARRAY3D(vol)
+        {
+            RFLOAT r = sqrt((RFLOAT)(k*k + i*i + j*j));
+            if (r < radius)
+            {
+            }
+            else if (r > radius_p)
+            {
+                c.sum += 1.;
+                c.idx.push_back(n);
+                c.rc.push_back(-1.);
+            }
+            else
+            {
+                RFLOAT raisedcos = 0.5 + 0.5 * cos(PI * (radius_p - r) / cosine_width );
+                c.sum += raisedcos;
+                c.idx.push_back(n);
+                c.rc.push_back(raisedcos);
+            }
+            n++;
+        }
+    }
+    RFLOAT *d = MULTIDIM_ARRAY(vol);
+    const long nr = c.idx.size();
+    RFLOAT sum_bg = 0.;
+    for (long m = 0; m < nr; m++)
+    {
+        const RFLOAT rc = c.rc[m];
+        if (rc < 0.) sum_bg += d[c.idx[m]];
+        else sum_bg += rc * d[c.idx[m]];
+    }
+    sum_bg /= c.sum;
+    for (long m = 0; m < nr; m++)
+    {
+        const RFLOAT rc = c.rc[m];
+        RFLOAT &v = d[c.idx[m]];
+        if (rc < 0.) v = sum_bg;
+        else v = (1 - rc) * v + rc * sum_bg;
+    }
+}
+
 void MlOptimiser::getFourierTransformsAndCtfs(
         long int part_id, int ibody, int metadata_offset,
         std::vector<MultidimArray<Complex > > &exp_Fimg,
@@ -6376,6 +6674,18 @@ void MlOptimiser::getFourierTransformsAndCtfs(
 
     Image<RFLOAT> img, rec_img;
     MultidimArray<Complex > Fimg, Faux;
+
+    // relion_refine_fast: one transformer and input array per thread, so that the FFTW plans are made once per
+    // thread instead of twice per particle (plan making is serialised, which limits scaling with threads). In the
+    // common case below (fast_direct), the image is also normalised and shifted from the batch straight into the
+    // transformer's input array, which is masked in place, and the transforms are used without copying them.
+    static thread_local FourierTransformer fast_tf;
+    static thread_local MultidimArray<RFLOAT> fast_tf_in;
+    const bool fast_direct = fast_mode && do_parallel_disc_io && !do_preread_images && mymodel.data_dim != 3 &&
+            !mydata.is_tomo && exp_nr_images == 1 && !(has_converged && do_use_reconstruct_images) &&
+            mymodel.nr_bodies == 1 && do_zero_mask && !do_helical_refine &&
+            !(mymodel.ref_dim == 2 && helical_tube_outer_diameter > 0.);
+    bool fast_have_img = false; // fast_tf_in holds the normalised, shifted image (img() is not used)
     MultidimArray<RFLOAT> Fctf, FstMulti; // SubtomoWeights
 
     // Get the image and recimg data for this particle
@@ -6408,7 +6718,7 @@ void MlOptimiser::getFourierTransformsAndCtfs(
                 img.read(fn_img);
                 img().setXmippOrigin();
             }
-            else
+            else if (!fast_direct)
             {
                 img() = exp_imgs[metadata_offset];
             }
@@ -6459,7 +6769,16 @@ void MlOptimiser::getFourierTransformsAndCtfs(
     }
 
     // Apply the norm_correction term
-    if (do_norm_correction)
+    if (fast_direct)
+    {
+        const RFLOAT fast_scale = do_norm_correction ? mymodel.avg_norm_correction / normcorr : 1.;
+        fast_have_img = fastTranslateWholeScaled2D(exp_imgs[metadata_offset], do_norm_correction, fast_scale,
+                                                   my_old_offset, fast_tf_in);
+        if (!fast_have_img)
+            img() = exp_imgs[metadata_offset];
+    }
+
+    if (do_norm_correction && !fast_have_img)
     {
 //#define DEBUG_NORM
 #ifdef DEBUG_NORM
@@ -6478,8 +6797,9 @@ void MlOptimiser::getFourierTransformsAndCtfs(
 
     // Don't pre-shift for subtomo 2D stacks, as those are no longer integer shifts in the projections
     // Subtomos are re-centered often anyway.
-    if (!mydata.is_tomo)
+    if (!mydata.is_tomo && !fast_have_img)
     {
+        if (!(fast_mode && fastSelfTranslateWhole2D(img(), my_old_offset)))
         selfTranslate(img(), my_old_offset, DONT_WRAP);
         if (has_converged && do_use_reconstruct_images)
             selfTranslate(rec_img(), my_old_offset, DONT_WRAP);
@@ -6511,9 +6831,22 @@ void MlOptimiser::getFourierTransformsAndCtfs(
 #endif
 
         // Always store FT of image without mask (to be used for the reconstruction)
+        // relion_refine_fast: see fast_tf above
         MultidimArray<RFLOAT> img_aux;
+        if (fast_have_img)
+        {
+            fast_tf.FourierTransform(fast_tf_in, Faux, false); // Faux: alias of the transform (used before the next one)
+        }
+        else if (fast_mode)
+        {
+            fast_tf_in = (has_converged && do_use_reconstruct_images) ? rec_img() : img();
+            fast_tf.FourierTransform(fast_tf_in, Faux);
+        }
+        else
+        {
         img_aux = (has_converged && do_use_reconstruct_images) ? rec_img() : img();
         transformer.FourierTransform(img_aux, Faux);
+        }
         windowFourierTransform(Faux, Fimg, image_current_size[optics_group]);
         CenterFFTbySign(Fimg);
 
@@ -6601,6 +6934,10 @@ void MlOptimiser::getFourierTransformsAndCtfs(
                 softMaskOutsideMapForHelix(img(), psi_deg, tilt_deg, my_mask_radius,
                         (helical_tube_outer_diameter / (2. * my_pixel_size)), width_mask_edge);
             }
+            else if (fast_have_img)
+                fastSoftMaskOutsideMap(fast_tf_in, my_mask_radius, (RFLOAT)width_mask_edge);
+            else if (fast_mode)
+                fastSoftMaskOutsideMap(img(), my_mask_radius, (RFLOAT)width_mask_edge);
             else
                 softMaskOutsideMap(img(), my_mask_radius, (RFLOAT)width_mask_edge);
         }
@@ -6612,6 +6949,16 @@ void MlOptimiser::getFourierTransformsAndCtfs(
 #endif
 
         // Store the Fourier Transform of the image Fimg
+        if (fast_have_img)
+        {
+            fast_tf.FourierTransform(fast_tf_in, Faux, false);
+        }
+        else if (fast_mode)
+        {
+            fast_tf_in = img();
+            fast_tf.FourierTransform(fast_tf_in, Faux);
+        }
+        else
         transformer.FourierTransform(img(), Faux);
 
         // Store the power_class spectrum of the whole image (to fill sigma2_noise between current_size and ori_size
@@ -6620,6 +6967,40 @@ void MlOptimiser::getFourierTransformsAndCtfs(
             MultidimArray<RFLOAT> spectrum;
             spectrum.initZeros(image_full_size[optics_group]/2 + 1);
             RFLOAT highres_Xi2 = 0.;
+            if (fast_mode && ZSIZE(Faux) == 1)
+            {
+                // relion_refine_fast: the same sums in the same order, with the resolution shell of each pixel
+                // (or -1 for the pixels that are skipped) computed once per thread and transform size
+                static thread_local std::vector<int> ires_tab;
+                static thread_local long tab_x = -1, tab_y = -1, tab_full = -1;
+                const long full2 = image_full_size[optics_group]/2 + 1;
+                if (tab_x != XSIZE(Faux) || tab_y != YSIZE(Faux) || tab_full != full2)
+                {
+                    ires_tab.resize(YXSIZE(Faux));
+                    long n = 0;
+                    FOR_ALL_ELEMENTS_IN_FFTW_TRANSFORM(Faux)
+                    {
+                        int ires = ROUND( sqrt( (RFLOAT)(kp*kp + ip*ip + jp*jp) ) );
+                        ires_tab[n++] = (ires > 0 && ires < full2 && !(jp==0 && ip < 0)) ? ires : -1;
+                    }
+                    tab_x = XSIZE(Faux); tab_y = YSIZE(Faux); tab_full = full2;
+                }
+                const int cur2 = image_current_size[optics_group]/2 + 1;
+                const int *tab = &ires_tab[0];
+                const Complex *pf = MULTIDIM_ARRAY(Faux);
+                RFLOAT *ps = MULTIDIM_ARRAY(spectrum);
+                const long nn = YXSIZE(Faux);
+                for (long n = 0; n < nn; n++)
+                {
+                    const int ires = tab[n];
+                    if (ires < 0) continue;
+                    RFLOAT normFaux = norm(pf[n]);
+                    ps[ires] += normFaux;
+                    if (ires >= cur2)
+                        highres_Xi2 += normFaux;
+                }
+            }
+            else
             FOR_ALL_ELEMENTS_IN_FFTW_TRANSFORM(Faux)
             {
                 int ires = ROUND( sqrt( (RFLOAT)(kp*kp + ip*ip + jp*jp) ) );
@@ -7331,6 +7712,47 @@ bool MlOptimiser::isSignificantAnyImageAnyTranslation(long int iorient, int exp_
 }
 
 
+// relion_refine_fast: when alignments are skipped (one orientation per particle, one pass), getAllSquaredDifferences
+// and storeWeightedSums project each reference in the same orientation at the same size. The last projection per
+// class is kept per thread and copied instead of projecting again (same values).
+struct FastProjCacheEntry
+{
+    int iter = -1;
+    long int part_id = -1;
+    Matrix2D<RFLOAT> A;
+    MultidimArray<Complex> F;
+};
+static thread_local std::vector<FastProjCacheEntry> fast_proj_cache;
+
+static bool fastSameMatrix(const Matrix2D<RFLOAT> &a, const Matrix2D<RFLOAT> &b)
+{
+    if (MAT_XSIZE(a) != MAT_XSIZE(b) || MAT_YSIZE(a) != MAT_YSIZE(b)) return false;
+    for (int i = 0; i < MAT_YSIZE(a); i++)
+        for (int j = 0; j < MAT_XSIZE(a); j++)
+            if (MAT_ELEM(a, i, j) != MAT_ELEM(b, i, j)) return false;
+    return true;
+}
+
+static void fastProjStore(int iter, long int part_id, int iclass, const Matrix2D<RFLOAT> &A, const MultidimArray<Complex> &F)
+{
+    if (iclass < 0) return;
+    if (fast_proj_cache.size() <= (size_t)iclass) fast_proj_cache.resize(iclass + 1);
+    FastProjCacheEntry &e = fast_proj_cache[iclass];
+    e.iter = iter;
+    e.part_id = part_id;
+    e.A = A;
+    e.F = F;
+}
+
+static bool fastProjLookup(int iter, long int part_id, int iclass, const Matrix2D<RFLOAT> &A, MultidimArray<Complex> &F)
+{
+    if (iclass < 0 || (size_t)iclass >= fast_proj_cache.size()) return false;
+    const FastProjCacheEntry &e = fast_proj_cache[iclass];
+    if (e.iter != iter || e.part_id != part_id || !fastSameMatrix(e.A, A) || !e.F.sameShape(F)) return false;
+    memcpy(MULTIDIM_ARRAY(F), MULTIDIM_ARRAY(e.F), MULTIDIM_SIZE(F) * sizeof(Complex));
+    return true;
+}
+
 void MlOptimiser::getAllSquaredDifferences(long int part_id, int ibody,
         int exp_ipass, int exp_current_oversampling, int metadata_offset,
         int exp_idir_min, int exp_idir_max, int exp_ipsi_min, int exp_ipsi_max,
@@ -7503,6 +7925,8 @@ void MlOptimiser::getAllSquaredDifferences(long int part_id, int ibody,
                                     A = mydata.obsModel.applyAnisoMag(A, optics_group);
                                     A = mydata.obsModel.applyScaleDifference(A, optics_group, mymodel.ori_size, mymodel.pixel_size);
                                     (mymodel.PPref[exp_iclass]).get2DFourierTransform(Fref, A);
+                                    if (fast_mode && do_skip_align && exp_nr_images == 1 && !mydata.is_tomo)
+                                        fastProjStore(iter, part_id, exp_iclass, A, Fref);
                                 }
 
 #ifdef TIMING
@@ -8664,6 +9088,8 @@ void MlOptimiser::storeWeightedSums(long int part_id, int ibody,
                                 }
                                 else
                                 {
+                                    if (!(fast_mode && do_skip_align && exp_nr_images == 1 && !mydata.is_tomo &&
+                                          fastProjLookup(iter, part_id, exp_iclass, A, Fref)))
                                     mymodel.PPref[exp_iclass].get2DFourierTransform(Fref, A);
                                 }
                             }
@@ -9191,12 +9617,22 @@ void MlOptimiser::storeWeightedSums(long int part_id, int ibody,
 
                                 // Perform this inside a mutex
                                 int my_mutex = exp_iclass % NR_CLASS_MUTEXES;
+                                double fast_bt0 = fast_stage_timing ? omp_get_wtime() : 0.;
                                 omp_set_lock(&global_mutex2[my_mutex]);
+                                double fast_bt1 = fast_stage_timing ? omp_get_wtime() : 0.;
                                 if (mymodel.nr_bodies > 1)
                                     (wsum_model.BPref[ibody + iproj_offset]).set2DFourierTransform(Fimg, Abody, &Fweight);
                                 else
                                     (wsum_model.BPref[exp_iclass + iproj_offset]).set2DFourierTransform(Fimg, A, &Fweight);
                                 omp_unset_lock(&global_mutex2[my_mutex]);
+                                if (fast_stage_timing)
+                                {
+                                    double dt4 = fast_bt1 - fast_bt0, dt5 = omp_get_wtime() - fast_bt1;
+                                    #pragma omp atomic
+                                    fast_stage_seconds[4] += dt4;
+                                    #pragma omp atomic
+                                    fast_stage_seconds[5] += dt5;
+                                }
     #ifdef TIMING
                                 // Only time one thread, as I also only time one MPI process
                                 if (part_id == mydata.sorted_idx[exp_my_first_part_id])

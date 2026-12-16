@@ -148,6 +148,11 @@
  *	Vmag(k,i,j)=20*log10(abs(Vfft(k,i,j)));
  * @endcode
  */
+// relion_refine_fast: fftw_cleanup() would destroy the planner that fftw_init_threads() configured with the threaded
+// solvers (a new planner has none, so all later plans would be single-threaded), and would invalidate the plans that
+// the expectation step keeps per thread. When true, FourierTransformer::cleanup() only destroys its own plans.
+extern bool relion_fftw_skip_cleanup;
+
 class FourierTransformer
 {
 public:

@@ -18,6 +18,7 @@
  * author citations must be preserved.
  ***************************************************************************/
 #include "src/ml_optimiser_mpi.h"
+#include <sched.h>
 #include "src/acc/cuda/cuda_fast_expectation.h" // (plain C++; also needed without CUDA for fastVerbose)
 #include "src/ml_optimiser.h"
 #ifdef _CUDA_ENABLED
@@ -98,6 +99,33 @@ void MlOptimiserMpi::finalise()
 void MlOptimiserMpi::initialise()
 {
 	fast_verb = (fast_mode && node->rank == 1) ? 1 : 0;
+
+	// relion_refine_fast: the leader does not process particles and does not run Blush, so its share of the threads
+	// of a node (MPI processes on the node x --j, at most the CPUs this process may use) is given to the followers on
+	// that node, for the CPU expectation step (e.g. --skip_align) and for Blush (classification).
+	// RELION_FAST_FOLLOWER_THREADS=0 and RELION_FAST_BLUSH_THREADS=<n> override this.
+	if (fast_mode)
+	{
+		MPI_Comm local;
+		MPI_Comm_split_type(MPI_COMM_WORLD, MPI_COMM_TYPE_SHARED, 0, MPI_INFO_NULL, &local);
+		int is_follower = node->isLeader() ? 0 : 1, local_followers = 0, local_ranks = 0;
+		MPI_Allreduce(&is_follower, &local_followers, 1, MPI_INT, MPI_SUM, local);
+		MPI_Comm_size(local, &local_ranks);
+		MPI_Comm_free(&local);
+		int ncpu = 0;
+		cpu_set_t cs;
+		CPU_ZERO(&cs);
+		if (sched_getaffinity(0, sizeof(cs), &cs) == 0) ncpu = CPU_COUNT(&cs);
+		const int nthr = XMIPP_MAX(1, nr_threads);
+		int avail = local_ranks * nthr;
+		if (ncpu > 0 && ncpu < avail) avail = ncpu;
+		const int per_follower = (local_followers > 0) ? XMIPP_MAX(nthr, avail / local_followers) : nthr;
+		if (do_blush && getenv("RELION_FAST_BLUSH_THREADS") == NULL)
+			setenv("RELION_FAST_BLUSH_THREADS", integerToString(per_follower).c_str(), 1);
+		const char *e_ft = getenv("RELION_FAST_FOLLOWER_THREADS");
+		if (!node->isLeader() && !(e_ft != NULL && atoi(e_ft) == 0))
+			fast_cpu_expectation_threads = per_follower;
+	}
 
 
 #ifdef DEBUG
@@ -749,7 +777,11 @@ will still yield good performance and possibly a more stable execution. \n" << s
 	if (fast_mode && node->isLeader() && nr_threads > 1)
 	{
 		if (fftw_init_threads() != 0)
+		{
 			fftw_plan_with_nthreads(nr_threads);
+			relion_fftw_skip_cleanup = true; // keep the threaded planner (see fftw.h)
+		}
+		fast_fftw_threads_fixed = true;
 	}
 #endif
 
@@ -2391,6 +2423,7 @@ void MlOptimiserMpi::maximization()
 #ifdef DEBUG
 	std::cerr << "MlOptimiserMpi::maximization: Entering " << std::endl;
 #endif
+	FastFftwThreadsScope fftw_threads(this); // fast mode: threaded FFTs of the reconstructions (followers)
 
 #ifdef TIMING
 	timer.tic(TIMING_RECONS);
@@ -2466,6 +2499,8 @@ void MlOptimiserMpi::maximization()
 					{
 
 						MultidimArray<RFLOAT> Iref_old;
+						static const bool max_timing = (getenv("RELION_FAST_MAX_TIMING") != NULL);
+						double mt0 = MPI_Wtime();
 
 						(wsum_model.BPref[ith_recons]).updateSSNRarrays(mymodel.tau2_fudge_factor,
 								mymodel.tau2_class[ith_recons],
@@ -2477,6 +2512,7 @@ void MlOptimiserMpi::maximization()
 								do_split_random_halves,
 								(do_join_random_halves || do_always_join_random_halves),
                                 do_correct_tau2_by_avgctf2);
+						double mt1 = MPI_Wtime();
 
 						if (do_external_reconstruct || do_blush)
 						{
@@ -2536,6 +2572,10 @@ void MlOptimiserMpi::maximization()
 										false);
 							}
 						}
+						if (max_timing && fast_mode)
+							std::cerr << " rank " << node->rank << " class " << iclass + 1 << ": updateSSNRarrays " << mt1 - mt0
+							          << " s, reconstruct " << MPI_Wtime() - mt1 << " s (pad_size " << wsum_model.BPref[ith_recons].pad_size
+							          << ", r_max " << wsum_model.BPref[ith_recons].r_max << ")" << std::endl;
 					}
 
 					// Apply the body mask
@@ -4033,6 +4073,9 @@ void MlOptimiserMpi::iterate()
 		}
 
 		double fast_t0 = MPI_Wtime();
+		fast_read_seconds = fast_particle_seconds = 0.;
+		for (int i = 0; i < 6; i++) fast_stage_seconds[i] = 0.;
+		fast_stage_timing = fast_mode && fastVerbose();
 		expectation();
 		double fast_t1 = MPI_Wtime();
 #ifdef DEBUG
@@ -4406,10 +4449,17 @@ void MlOptimiserMpi::iterate()
 		if (fast_mode && node->rank == 1)
 		{
 			double fast_t4 = MPI_Wtime();
-			std::cout << " relion_refine_fast: iteration " << iter << " wall times (rank " << node->rank << "): expectation= " << fast_t1 - fast_t0
-			          << " s, combine+symmetrise= " << fast_t2 - fast_t1 << " s, maximization= " << fast_t3 - fast_t2
+			std::cout << " relion_refine_fast: iteration " << iter << " wall times (rank " << node->rank << "): expectation= " << fast_t1 - fast_t0 << " s";
+			if (fast_read_seconds > 0. || fast_particle_seconds > 0.)
+				std::cout << " (reading images= " << fast_read_seconds << " s, particles= " << fast_particle_seconds << " s)";
+			std::cout << ", combine+symmetrise= " << fast_t2 - fast_t1 << " s, maximization= " << fast_t3 - fast_t2
 			          << " s, FSC/write/other= " << fast_t4 - fast_t3 << " s" << std::endl;
 		}
+		if (fast_mode && node->rank == 1 && fastVerbose() && fast_particle_seconds > 0.)
+			std::cout << " relion_refine_fast: iteration " << iter << " particle loop thread-seconds (rank 1): image preparation= "
+			          << fast_stage_seconds[0] << ", squared differences= " << fast_stage_seconds[1] << ", weights= " << fast_stage_seconds[2]
+			          << ", weighted sums= " << fast_stage_seconds[3] << " (of which waiting for backprojection lock= " << fast_stage_seconds[4]
+			          << ", backprojection= " << fast_stage_seconds[5] << ")" << std::endl;
 		if (fast_mode && (node->rank == 1 || node->isLeader()) && fastVerbose())
 		{
 			std::cout << " relion_refine_fast: iteration " << iter << " detail (rank " << node->rank << "): barrier= " << fast_s1 - fast_t1

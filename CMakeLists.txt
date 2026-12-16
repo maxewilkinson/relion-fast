@@ -607,6 +607,7 @@ endforeach()
 # configure_file also makes cmake re-run (and re-copy) when the source script changes.
 list(APPEND RELION_PYTHON_SCRIPTS
 	trace_amyloids.py
+	blush_fast.py
 )
 
 foreach (SCRIPT_FILE ${RELION_PYTHON_SCRIPTS})

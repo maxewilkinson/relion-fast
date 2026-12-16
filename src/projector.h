@@ -242,6 +242,12 @@ public:
 	 */
 	void griddingCorrect(MultidimArray<RFLOAT> &vol_in);
 
+	/* relion_refine_fast: computeFourierTransformMap (3D, CPU) runs its loops over the padded volume with nr_threads
+	 * OpenMP threads and only visits the transform within r_max (same output). Off (false) for the standard programs.
+	 */
+	static bool fast_cpu_threads;
+	void griddingCorrectThreads(MultidimArray<RFLOAT> &vol_in, int nr_threads);
+
 	/*
 	* Go from the Projector-centered fourier transform back to FFTW-uncentered one
 	*/

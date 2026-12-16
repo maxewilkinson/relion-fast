@@ -114,10 +114,14 @@ void FourierTransformer::clear()
 
 }
 
+bool relion_fftw_skip_cleanup = false;
+
 void FourierTransformer::cleanup()
 {
 	// First clear object and destroy plans
 	clear();
+	if (relion_fftw_skip_cleanup)
+		return;
 	// Then clean up all the junk fftw keeps lying around
 	// SOMEHOW THE FOLLOWING IS NOT ALLOWED WHEN USING MULTPLE TRANSFORMER OBJECTS....
 #ifdef RELION_SINGLE_PRECISION

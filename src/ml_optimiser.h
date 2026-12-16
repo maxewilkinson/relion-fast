@@ -480,6 +480,25 @@ public:
 	void fastReconstruct(BackProjector &bp, MultidimArray<RFLOAT> &vol_out, int max_iter_preweight, bool do_map,
 			const MultidimArray<RFLOAT> &tau2, RFLOAT tau2_fudge = 1, RFLOAT normalise = 1, int minres_map = -1);
 	bool fast_recon_warned = false;
+	double fast_read_seconds = 0., fast_particle_seconds = 0.; // fast mode, CPU expectation: this iteration's image reading and particle loop
+	// fast mode, CPU expectation, RELION_FAST_VERBOSE=1: thread-seconds of (0) image preparation, (1) squared differences,
+	// (2) weights, (3) weighted sums, (4) waiting for the backprojection lock, (5) backprojection
+	double fast_stage_seconds[6] = {0., 0., 0., 0., 0., 0.};
+	// fast mode, MPI followers: threads for the CPU expectation step (the leader's share of the node's threads is
+	// given to the followers, as the leader does not process particles); 0 = nr_threads
+	int fast_cpu_expectation_threads = 0;
+	bool fast_cpu_threads_reported = false;
+	bool fast_stage_timing = false;
+	// relion_refine_fast (FFTW builds): threaded FFTW for the large serial FFTs of the reconstruction and the projector
+	// maps (nr_threads), single-threaded FFTW otherwise (FFTs inside the parallel parts). RELION_FAST_FFTW_THREADS=0: off.
+	void fastFftwThreads(bool on);
+	bool fast_fftw_threads_fixed = false; // MPI leader: always threaded
+	struct FastFftwThreadsScope
+	{
+		MlOptimiser *opt;
+		FastFftwThreadsScope(MlOptimiser *o) : opt(o) { opt->fastFftwThreads(true); }
+		~FastFftwThreadsScope() { opt->fastFftwThreads(false); }
+	};
 	size_t fastGpuReserveBytes(size_t free_bytes);
 	size_t fast_gpu_reserve_bytes = 0;
 	// Per-batch image names (split once from exp_fn_img), only filled in fast mode

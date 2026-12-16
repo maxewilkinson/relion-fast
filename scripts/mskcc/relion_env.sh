@@ -131,11 +131,15 @@ export RELION_QSUB_NRTHREADS_MULTIBODY=5
 export RELION_QSUB_EXTRA1_DEFAULT_MULTIBODY=128G
 export RELION_QSUB_EXTRA2_DEFAULT_MULTIBODY=2-00:00:00
 
-# Bayesian polishing and CTF refinement (CPU; not benchmarked here)
-export RELION_QSUB_NRMPI_MOTIONREFINE=8
-export RELION_QSUB_NRTHREADS_MOTIONREFINE=6
-export RELION_QSUB_EXTRA1_DEFAULT_MOTIONREFINE=256G
-export RELION_QSUB_EXTRA2_DEFAULT_MOTIONREFINE=1-00:00:00
+# Bayesian polishing (CPU, one node; see README_fast.md). 6 MPI x 8 threads: 240 K3 movies (40 frames, 4092 x 5760)
+# in 166 s, 39 GB. Each MPI process needs about 1.5 x one movie in 32-bit floats (frames x width x height x 4 bytes)
+# plus 0.1 GB per thread: about 6.5 GB for these movies; more processes do not make it faster.
+export RELION_QSUB_NRMPI_MOTIONREFINE=6
+export RELION_QSUB_NRTHREADS_MOTIONREFINE=8
+export RELION_QSUB_EXTRA1_DEFAULT_MOTIONREFINE=96G
+export RELION_QSUB_EXTRA2_DEFAULT_MOTIONREFINE=12:00:00
+
+# CTF refinement (CPU; not benchmarked here)
 export RELION_QSUB_NRMPI_CTFREFINE=3
 export RELION_QSUB_NRTHREADS_CTFREFINE=12
 export RELION_QSUB_EXTRA1_DEFAULT_CTFREFINE=64G

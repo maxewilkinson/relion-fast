@@ -18,6 +18,7 @@
  * author citations must be preserved.
  ***************************************************************************/
 #include "src/projector.h"
+#include <omp.h>
 #include <src/jaz/gravis/t3Vector.h>
 #include <src/time.h>
 #include <src/jaz/image/buffered_image.h>
@@ -137,6 +138,9 @@ void Projector::computeFourierTransformMap(
 	ref_dim = vol_in.getDim();
 
 	bool do_fourier_mask = (fourier_mask != NULL);
+	// relion_refine_fast: threaded CPU loops (see projector.h)
+	const bool fast_cpu = fast_cpu_threads && do_heavy && !do_gpu && vol_in.getDim() == 3;
+	const int fast_nthr = XMIPP_MAX(1, nr_threads);
 
 	// Make Mpad
 	switch (ref_dim)
@@ -152,10 +156,10 @@ void Projector::computeFourierTransformMap(
 			normfft = (RFLOAT)(padding_factor * padding_factor * ori_size);
 		break;
 	case 3:
-		if(do_heavy)
+		if(do_heavy && !fast_cpu)
 			Mpad.initZeros(padoridim, padoridim, padoridim);
 		else
-			Mpad.reshape(padoridim, padoridim, padoridim);
+			Mpad.reshape(padoridim, padoridim, padoridim); // (fast_cpu: zeroed below by all threads)
 		if (data_dim == 3)
 			normfft = (RFLOAT)(padding_factor * padding_factor * padding_factor);
 		else
@@ -309,7 +313,10 @@ void Projector::computeFourierTransformMap(
 			}
 			else
 #endif
-			griddingCorrect(vol_in);
+			{
+				if (fast_cpu) griddingCorrectThreads(vol_in, fast_nthr);
+				else griddingCorrect(vol_in);
+			}
 		else
 			vol_in.setXmippOrigin();
 	}
@@ -335,6 +342,18 @@ void Projector::computeFourierTransformMap(
 		}
 		else
 #endif
+		if (fast_cpu)
+		{
+			#pragma omp parallel for num_threads(fast_nthr) schedule(static)
+			for (long int k = 0; k < ZSIZE(Mpad); k++)
+				memset(&DIRECT_A3D_ELEM(Mpad, k, 0, 0), 0, YXSIZE(Mpad) * sizeof(RFLOAT));
+			#pragma omp parallel for num_threads(fast_nthr) schedule(static)
+			for (long int k = STARTINGZ(vol_in); k <= FINISHINGZ(vol_in); k++)
+			for (long int i = STARTINGY(vol_in); i <= FINISHINGY(vol_in); i++)
+			for (long int j = STARTINGX(vol_in); j <= FINISHINGX(vol_in); j++)
+				A3D_ELEM(Mpad, k, i, j) = A3D_ELEM(vol_in, k, i, j);
+		}
+		else
 		FOR_ALL_ELEMENTS_IN_ARRAY3D(vol_in) // This will also work for 2D
 			A3D_ELEM(Mpad, k, i, j) = A3D_ELEM(vol_in, k, i, j);
 	}
@@ -435,8 +454,12 @@ void Projector::computeFourierTransformMap(
 		}
 		else
 #endif
-		CenterFFTbySign(Faux);
+		{
+			if (!(fast_cpu && STARTINGX(Faux) == 0 && STARTINGY(Faux) == 0 && STARTINGZ(Faux) == 0))
+				CenterFFTbySign(Faux);
+		}
 	TIMING_TOC(TIMING_CENTER);
+	const bool fast_fill = fast_cpu && STARTINGX(Faux) == 0 && STARTINGY(Faux) == 0 && STARTINGZ(Faux) == 0;
 
 	TIMING_TIC(TIMING_INIT2);
 	// Free memory: Mpad no longer needed
@@ -506,6 +529,73 @@ void Projector::computeFourierTransformMap(
 		}
 		else
 #endif
+		if (fast_fill)
+		{
+			// Only the k, i and j within r_max (as kp, ip, jp), in the same order as below. First the data (with
+			// CenterFFTbySign's sign change, which was skipped above) with all threads, then the power spectrum sums
+			// and the high-pass filter in the original order.
+			long int R = (long int)floor(sqrt((double)max_r2));
+			while (R * R > max_r2) R--;
+			while ((R + 1) * (R + 1) <= max_r2) R++;
+			std::vector<long int> ks, is;
+			for (long int k = 0; k < ZSIZE(Faux); k++)
+			{
+				long int kp = (k < XSIZE(Faux)) ? k : k - ZSIZE(Faux);
+				if (ABS(kp) <= R) ks.push_back(k);
+			}
+			for (long int i = 0; i < YSIZE(Faux); i++)
+			{
+				long int ip = (i < XSIZE(Faux)) ? i : i - YSIZE(Faux);
+				if (ABS(ip) <= R) is.push_back(i);
+			}
+			const long int jmax = XMIPP_MIN(R, (long int)XSIZE(Faux) - 1);
+			#pragma omp parallel for num_threads(fast_nthr) schedule(dynamic, 1)
+			for (long int ik = 0; ik < (long int)ks.size(); ik++)
+			{
+				const long int k = ks[ik], kp = (k < XSIZE(Faux)) ? k : k - ZSIZE(Faux);
+				RFLOAT w = 1.;
+				for (long int ii = 0; ii < (long int)is.size(); ii++)
+				{
+					const long int i = is[ii], ip = (i < XSIZE(Faux)) ? i : i - YSIZE(Faux);
+					for (long int j = 0, jp = 0; j <= jmax; j++, jp = j)
+					{
+						int r2 = kp*kp + ip*ip + jp*jp;
+						if (r2 <= max_r2)
+						{
+							if (do_fourier_mask) w = FFTW_ELEM(*fourier_mask, ROUND(kp/padding_factor), ROUND(ip/padding_factor), ROUND(jp/padding_factor));
+							Complex f = DIRECT_A3D_ELEM(Faux, k, i, j);
+							if (((k ^ i ^ j) & 1) != 0) f *= -1;
+							A3D_ELEM(data, kp, ip, jp) = w * f * normfft;
+						}
+					}
+				}
+			}
+			std::vector<int> ires_of(max_r2 + 1);
+			for (int r2 = 0; r2 <= max_r2; r2++)
+				ires_of[r2] = ROUND( sqrt((RFLOAT)r2) / padding_factor );
+			for (long int ik = 0; ik < (long int)ks.size(); ik++)
+			{
+				const long int k = ks[ik], kp = (k < XSIZE(Faux)) ? k : k - ZSIZE(Faux);
+				for (long int ii = 0; ii < (long int)is.size(); ii++)
+				{
+					const long int i = is[ii], ip = (i < XSIZE(Faux)) ? i : i - YSIZE(Faux);
+					for (long int j = 0, jp = 0; j <= jmax; j++, jp = j)
+					{
+						int r2 = kp*kp + ip*ip + jp*jp;
+						if (r2 <= max_r2)
+						{
+							if (do_fourier_mask) weight = FFTW_ELEM(*fourier_mask, ROUND(kp/padding_factor), ROUND(ip/padding_factor), ROUND(jp/padding_factor));
+							int ires = ires_of[r2];
+							DIRECT_A1D_ELEM(power_spectrum, ires) += norm(A3D_ELEM(data, kp, ip, jp)) / 2.;
+							DIRECT_A1D_ELEM(counter, ires) += weight;
+							if (r2 <= min_r2)
+								A3D_ELEM(data, kp, ip, jp) = 0;
+						}
+					}
+				}
+			}
+		}
+		else
 		FOR_ALL_ELEMENTS_IN_FFTW_TRANSFORM(Faux) // This will also work for 2D
 		{
 			int r2 = kp*kp + ip*ip + jp*jp;
@@ -590,6 +680,32 @@ void Projector::computeFourierTransformMap(
 	proj_timer.printTimes(false);
 #endif
 
+}
+
+bool Projector::fast_cpu_threads = false;
+
+// Same as griddingCorrect, with OpenMP threads (each voxel is independent)
+void Projector::griddingCorrectThreads(MultidimArray<RFLOAT> &vol_in, int nr_threads)
+{
+	vol_in.setXmippOrigin();
+	if (!(interpolator==TRILINEAR || interpolator==NEAREST_NEIGHBOUR))
+		REPORT_ERROR("BUG Projector::griddingCorrect: unrecognised interpolator scheme.");
+	#pragma omp parallel for num_threads(XMIPP_MAX(1, nr_threads)) schedule(static)
+	for (long int k = STARTINGZ(vol_in); k <= FINISHINGZ(vol_in); k++)
+	for (long int i = STARTINGY(vol_in); i <= FINISHINGY(vol_in); i++)
+	for (long int j = STARTINGX(vol_in); j <= FINISHINGX(vol_in); j++)
+	{
+		RFLOAT r = sqrt((RFLOAT)(k*k+i*i+j*j));
+		if (r > 0.)
+		{
+			RFLOAT rval = r / (ori_size * padding_factor);
+			RFLOAT sinc = sin(PI * rval) / ( PI * rval);
+			if (interpolator==NEAREST_NEIGHBOUR && r_min_nn == 0)
+				A3D_ELEM(vol_in, k, i, j) /= sinc;
+			else
+				A3D_ELEM(vol_in, k, i, j) /= sinc * sinc;
+		}
+	}
 }
 
 void Projector::griddingCorrect(MultidimArray<RFLOAT> &vol_in)

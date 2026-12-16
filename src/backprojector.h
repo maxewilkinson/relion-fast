@@ -295,6 +295,15 @@ public:
 	                      bool is_whole_instead_of_half = false,
                           bool correct_tau2_by_avgctf2 = false);
 
+	/* relion_refine_fast: externalReconstruct writes only the rows of its padded Fourier-space files that can contain
+	 * data and leaves the rest of each file as a hole (which reads as zeros): the same file contents, without
+	 * allocating, filling and writing the whole padded arrays. RELION_FAST_SPARSE_EXTERNAL=0: off.
+	 */
+	static bool fast_sparse_external;
+	// relion_refine_fast: keep one relion_python_blush process for all Blush calls of this process (set when the
+	// expectation step runs on the CPU, i.e. the GPU memory is not needed by the fast engine)
+	static bool fast_blush_persist;
+
 	/* Get the 3D reconstruction, but perform it through a system call outside relion_refine!
 	*/
 	void externalReconstruct(MultidimArray<RFLOAT> &vol_out,

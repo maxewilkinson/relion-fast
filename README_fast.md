@@ -173,11 +173,53 @@ Validation (continuations of both binaries from the same checkpoint):
 | EM, one iteration | 99.82% | 99.76% | same log-likelihood; class distributions to 3e-5; class averages corr >= 0.999994 |
 | VDAM, 4 mini-batch iterations + final iteration | 99.55% | 99.39% | log-likelihood 6.014010e8 vs 6.014014e8; class averages corr >= 0.99999 |
 
+## 3D classification without alignment (`--skip_align`)
+
+RELION 5 has no GPU (or ALTCPU) expectation step for `--skip_align`: it switches them off, and *Use GPU
+acceleration* then only moves the FFTs of the reference maps and Blush to the GPU. `relion_refine_fast` keeps
+RELION's CPU expectation code for these runs and makes it, and everything around it, faster:
+
+* **Particles** (output bit-identical to the standard code with one thread and a fixed random seed): FFTW plans and
+  arrays are kept per thread (RELION made two new plans per particle inside a global lock); each image is normalised
+  and shifted straight into the FFT input and masked there, with cached mask weights; the projection of each class
+  made for the squared differences is reused for the weighted sums (it was computed twice); images are read by many
+  threads.
+* **Threads of the MPI leader**: the leader does not process particles or run Blush, so its share of the threads of
+  a node goes to the followers there. With 3 MPI processes x 8 threads (24 CPUs), each of the 2 followers uses 12
+  threads for the particles and for Blush, instead of 8 with 8 CPUs idle. `RELION_FAST_FOLLOWER_THREADS=0` keeps `--j`.
+* **Reference maps and reconstructions**: FFTW threads are used (non-MKL builds). In RELION 5, `fftw_cleanup()`
+  after each reconstruction destroys FFTW's threaded planner, so all later plans were single-threaded; this is
+  avoided. The loops over the padded map (gridding correction, padding, sign change, copy within r_max) also use all
+  threads.
+* **Blush** (classification): `relion_python_blush` runs `relion_blush_fast.py`, the same model and maths with a much
+  faster preparation of its input (RELION's Blush resamples the whole padded box in float64 with a single-threaded
+  640^3 FFT, while holding the GPU). Output equal to RELION's Blush within 2e-7 (relative). When the expectation step
+  runs on the CPU, one Python process per MPI process serves all classes and iterations (python, torch and the model
+  were loaded for every class, 3-4 s each; `RELION_FAST_BLUSH_PERSIST=0`: one process per class). Per class at box 320: 34 s -> 2.7 s with a GPU,
+  44 s -> 7-12 s on 18-6 CPU cores (most of it is the neural network itself). The files written for it are sparse
+  (identical contents, 23 MB instead of 526 MB on disk each).
+
+Each iteration's wall-time line also gives the time spent reading images and in the particle loop.
+
+Validation: with one thread and a fixed `--random_seed`, the output files are bit-identical to `relion_refine`
+(2,000 particles, 3 iterations: class maps and data.star). With threads, RELION itself is not reproducible
+(backprojection order); fast and standard runs differ from each other as much as two standard runs do (20,000
+particles, K=4, Blush, same seed, iteration 5: map correlation 0.99965-0.99971 and 95.5 % of the particles in the
+same class, against 0.99953-0.99963 and 94.7 % between two standard runs).
+
+Benchmarks (box 320, 0.963 A/pixel, K=4, `--skip_align`, Blush, `--pad 2`):
+
+| data, hardware | relion_refine_mpi | relion_refine_fast_mpi |
+|---|---|---|
+| 20,000 particles on local SSD, 3 MPI x 6 threads (18 CPUs), Blush on an A40 | 156-160 s per iteration | 20-23 s per iteration |
+| 136,614 particles on /data1, 3 MPI x 8 threads on a 24-CPU node, Blush on the CPU, 4 iterations | 1415 s, 38 GB | 274 s, 17 GB |
+
+
 ## Fallbacks (iterations that use the standard code)
 
-Multi-body refinement, helical refinement, subtomogram averaging, no `--gpu`, skip-align/rotate,
-local angular searches with more than one class, SOM / seed generation iterations, reconstruct
-images, optics groups with different box or pixel sizes, and anisotropic magnification. In these
+Multi-body refinement, helical refinement, subtomogram averaging, no `--gpu`, skip-align/rotate (with the CPU
+speed-ups described above), local angular searches with more than one class, SOM / seed generation iterations,
+reconstruct images, optics groups with different box or pixel sizes, and anisotropic magnification. In these
 cases the run behaves exactly like `relion_refine`.
 
 Fixed in December 2026: 3D classification with several classes could stop with "CUDA error: invalid configuration
@@ -199,7 +241,16 @@ argument" (more than 65535 orientations put in the y dimension of a kernel launc
 | `RELION_FAST_DENSE_DEFER` | 1 | 0 = backproject dense-route slice banks once per batch |
 | `RELION_FAST_DENSE_DEFER_GB` | 6 | GPU memory used to collect broad-posterior particles before backprojecting |
 | `RELION_FAST_BP_HASH` | 1 | 0 = plain atomic backprojection in the subset route |
-| `RELION_FAST_VERBOSE` | 0 | 1 = print detailed timings and route statistics |
+| `RELION_FAST_VERBOSE` | 0 | 1 = print detailed timings and route statistics (CPU expectation: time per stage) |
+| `RELION_FAST_READ_THREADS` | max(16, threads) | threads reading the images of a batch (CPU expectation step) |
+| `RELION_FAST_FFTW_THREADS` | 1 | 0 = single-threaded FFTW for reference maps and reconstructions (as in RELION) |
+| `RELION_FAST_MAP_THREADS` | 1 | 0 = single-threaded loops when making the reference maps on the CPU |
+| `RELION_FAST_BLUSH` | 1 | 0 = run RELION's own Blush (`relion_blush`) for classification |
+| `RELION_FAST_BLUSH_THREADS` | node's threads / followers | CPU threads of Blush (when it runs without a GPU) |
+| `RELION_FAST_BLUSH_PERSIST` | 1 | 0 = start `relion_python_blush` for every class (as RELION does) instead of once (CPU expectation step only) |
+| `RELION_FAST_FOLLOWER_THREADS` | 1 | 0 = MPI followers use `--j` threads in the CPU expectation step (not the leader's too) |
+| `RELION_FAST_SPARSE_EXTERNAL` | 1 | 0 = write the Blush/external reconstruction input files in full |
+| `RELION_FAST_MAX_TIMING` | 0 | 1 = print the reconstruction time of each class |
 
 ## Code map
 
@@ -420,6 +471,50 @@ Topaz scores depend slightly on the GPU model (cuDNN): the same micrographs pick
 scores differing by up to 0.008 and a few different picks near the threshold. On one GPU, the results are identical
 whatever the batching or array tasks.
 
+# Bayesian polishing (relion_motion_refine)
+
+Changes to the standard program. With `--j 1` the output files are identical to RELION 5.0.1 (8 MRC and 6 STAR
+files compared byte for byte; also with `--B_parts 20` and `RELION_POLISH_REUSE_FRAMES=0`). With more threads,
+RELION 5.0.1 itself gives slightly different particles from run to run (defective pixels are filled with `rand()`
+values from several threads), and so does this version.
+
+Loading the movies took about 98 % of the time (the 18-h polishing job of the benchmark data set below spent 10.9 s
+per movie in `loadMovie`):
+
+* **TIFF movies are read whole and decoded by all threads** (they were read and decoded strip by strip by one
+  thread); defect and hot-pixel lists are made once per movie instead of once per frame.
+* **Frame combination decoded the whole movie once per frame**; it now decodes it once.
+* **Motion estimation and frame combination share the loaded frames** of a micrograph (they were loaded twice), and
+  the next movie is read in the background while the current one is processed.
+* **Bug fix:** with a single frame (`--first_frame` = `--last_frame`), the frame offset was ignored.
+
+Benchmark: 240 micrographs per run (K3, 40 frames, 4092 x 5760 LZW TIFF, 164 MB each, read cold from /data1), box 480
+rescaled to 320, one 52-CPU node of the cpu partition; peak memory is anonymous memory (no page cache).
+
+| MPI x threads | wall time | peak memory |
+|---|---|---|
+| RELION 5.0.1, 5 x 8 | 996 s | 35 GB |
+| 1 x 52 | 804 s | 10.6 GB |
+| 2 x 26 | 263 s | 17.9 GB |
+| 4 x 13 | 188 s | 29.8 GB |
+| 6 x 8 | 166 s | 39.3 GB |
+| 13 x 4 | 167 s | 80 GB |
+| 26 x 2 | 184 s | 153 GB |
+| 6 x 8, `--B_parts 500` | 133 s | 40 GB |
+
+Use 6-8 MPI processes x 6-8 threads per node (more processes add memory, about 6 GB each for these movies, without
+gaining speed); several nodes can be used with more MPI processes. By default (`--B_parts` -1: all particles),
+motion is first estimated on every micrograph to fit the B-factors and every movie is then loaded a second time to
+combine the frames. With `--B_parts <n>` (*Additional arguments*), only the micrographs that hold the first *n*
+particles are loaded twice; e.g. `--B_parts 10000` gives B-factors from 10000 particles and saves about 20 %.
+
+| environment variable | effect |
+|---|---|
+| `RELION_POLISH_PREFETCH=0` | do not read the next movie in the background |
+| `RELION_POLISH_REUSE_FRAMES=0` | load the frames again for frame combination |
+| `RELION_POLISH_RECOMBINE_PER_FRAME=1` | old frame combination (one frame at a time; less memory, much slower) |
+| `RELION_POLISH_TIMING=1` | print movie loading times |
+
 # Cluster set-up (GUI defaults and SLURM submission)
 
 The GUI can give every job type resources that suit it on the cluster, so that most jobs are submitted without
@@ -499,12 +594,13 @@ GPU nodes have 4 GPUs and 56-64 cores (or 8 GPUs and 64-128 cores), so a 1-GPU j
 | 2D classification (VDAM), initial model | 1 x 12 | 1 | 64G | 12:00:00 | gpu |
 | 3D classification, 3D auto-refine | 3 x 5 | 1 | 128G | 1-00:00:00 | gpu |
 | Multi-body | 3 x 5 | 1 | 128G | 2-00:00:00 | gpu |
-| Polishing | 8 x 6 | - | 256G | 1-00:00:00 | cpu |
+| Polishing | 6 x 8 | - | 96G | 12:00:00 | cpu |
 | CTF refinement | 3 x 12 | - | 64G | 12:00:00 | cpu |
 | Import, manual picking, selection, join, mask creation, post-processing | run where the GUI runs | | | | |
 
 Fast binaries and *Use GPU acceleration* are on by default. The motion-correction and refinement values come from
 the benchmarks above (motion correction is limited by reading the movies, about 1.3 GB/s per node; 3D refinement
-and classification use one GPU well with two worker processes). The values for polishing and CTF refinement were
-not benchmarked.
+and classification use one GPU well with two worker processes; polishing: see
+[Bayesian polishing](#bayesian-polishing-relion_motion_refine), about 6.5 GB per MPI process for 40-frame K3 movies).
+The values for CTF refinement were not benchmarked.
 
