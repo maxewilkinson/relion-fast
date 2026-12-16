@@ -217,6 +217,8 @@ struct MovieSlot
 	// MRC / TIFF movies: frames decoded by the reader (RELION's readers), stored as uint8 / uint16 / float (host_type 1/2/4)
 	int host_type = 0, fnx = 0, fny = 0, fnn = 0;
 	std::vector<int> frames;
+	// TIFF movies: the whole file, decoded from memory
+	std::vector<unsigned char> raw;
 	std::string error;
 	double t_read = 0;
 };
@@ -235,12 +237,69 @@ bool mcEnsureSlot(MovieSlot &slot, size_t bytes)
 	return slot.buf != NULL;
 }
 
+// Reads [0, size) of an open file into buf with nthreads parallel streams of large reads
+bool mcPreadAll(int fd, unsigned char *buf, size_t size, int nthreads)
+{
+	nthreads = std::max(1, std::min<int>(nthreads, (int)(size / (8 << 20)) + 1));
+	std::vector<std::thread> th;
+	std::vector<int> ok(nthreads, 1);
+	for (int t = 0; t < nthreads; t++)
+		th.push_back(std::thread([&, t]() {
+			size_t a = size * t / nthreads, b = size * (t + 1) / nthreads;
+			while (a < b)
+			{
+				ssize_t r = pread(fd, buf + a, std::min<size_t>(b - a, 16 << 20), a);
+				if (r <= 0) { ok[t] = 0; return; }
+				a += r;
+			}
+		}));
+	for (auto &t : th) t.join();
+	for (int t = 0; t < nthreads; t++)
+		if (!ok[t]) return false;
+	return true;
+}
+
+// TIFF movies are read whole into memory with a few large reads and decoded from there, with RELION's TIFF decoder
+// (readTIFF, as when reading from the file). Reading from the file reopens it and walks its directories for every
+// frame: many small reads, which became the limit on NFS when several nodes read at once (K3 TIFF on /ifs, 4 array
+// tasks: 2.0-2.2 s/movie instead of 0.8, while plain reads gave each node 470 MB/s). RELION_FAST_MC_TIFF_IN_MEMORY=0
+// reads from the file as before.
+bool mcTiffInMemory(const FileName &fn)
+{
+	static const bool on = mcEnvInt("RELION_FAST_MC_TIFF_IN_MEMORY", 1) != 0;
+	FileName ext = fn.getFileFormat();
+	if (ext == "gain") ext = "tif";   // as fImageHandler::openFile
+	// plain file names only (no "n@stack", "file:tif" or "%" forms)
+	return on && ext.contains("tif") && fn == fn.removeFileFormat() && fn.find_first_of("@%") == std::string::npos;
+}
+
+bool mcReadWholeFile(const FileName &fn, std::vector<unsigned char> &raw, size_t &size, int nthreads, std::string &error)
+{
+	int fd = open(fn.c_str(), O_RDONLY);
+	if (fd < 0) { error = "Failed to open " + fn; return false; }
+	struct stat stt;
+	if (fstat(fd, &stt) != 0) { close(fd); error = "Failed to stat " + fn; return false; }
+	size = stt.st_size;
+	if (raw.size() < size + 1) raw.resize(size + size / 8 + 1);
+	const bool ok = mcPreadAll(fd, raw.data(), size, nthreads);
+	close(fd);
+	if (!ok) { error = "Failed to read " + fn; return false; }
+	return true;
+}
+
 // Decodes the selected frames of an MRC / TIFF movie with RELION's image readers (as executeOwnMotionCorrection does),
 // and stores them compactly: as uint8 or uint16 when that is exact (counting detectors), otherwise as float.
-bool mcReadFrames(const FileName &fn, MovieSlot &slot, int first_frame_sum, int last_frame_sum, int nthreads)
+bool mcReadFrames(const FileName &fn, MovieSlot &slot, int first_frame_sum, int last_frame_sum, int nthreads, int read_streams)
 {
+	const bool in_memory = mcTiffInMemory(fn);
+	size_t raw_size = 0;
+	if (in_memory && !mcReadWholeFile(fn, slot.raw, raw_size, read_streams, slot.error)) return false;
+	auto readImage = [&](Image<float> &img, bool readdata, long int select_img) {
+		if (in_memory) img.readTiffInMemory(slot.raw.data(), raw_size, readdata, select_img);
+		else img.read(fn, readdata, select_img, false, true);
+	};
 	Image<float> Ihead;
-	Ihead.read(fn, false, -1, false, true);
+	readImage(Ihead, false, -1);
 	slot.fnx = XSIZE(Ihead()); slot.fny = YSIZE(Ihead()); slot.fnn = NSIZE(Ihead());
 	slot.frames.clear();
 	for (int i = 0; i < slot.fnn; i++)
@@ -259,7 +318,7 @@ bool mcReadFrames(const FileName &fn, MovieSlot &slot, int first_frame_sum, int 
 		if (attempt == 0)
 		{
 			Image<float> I0;
-			I0.read(fn, true, slot.frames[0], false, true);
+			readImage(I0, true, slot.frames[0]);
 			float vmax = 0; bool integral = true;
 			for (size_t k = 0; k < npix && integral; k++)
 			{
@@ -278,7 +337,7 @@ bool mcReadFrames(const FileName &fn, MovieSlot &slot, int first_frame_sum, int 
 				Image<float> img;
 				for (int k = t; k < n; k += nt)
 				{
-					img.read(fn, true, slot.frames[k], false, true);
+					readImage(img, true, slot.frames[k]);
 					const float *src = MULTIDIM_ARRAY(img());
 					if (type == 4) { memcpy(slot.buf + (size_t)k * npix * 4, src, npix * 4); continue; }
 					const float lim = (type == 1) ? 255.f : 65535.f;
@@ -360,23 +419,9 @@ bool mcReadFile(const FileName &fn, MovieSlot &slot, int nthreads)
 #endif
 		if (!slot.buf) { close(fd); slot.error = "Failed to allocate memory for " + fn; return false; }
 	}
-	nthreads = std::max(1, std::min<int>(nthreads, (int)(size / (8 << 20)) + 1));
-	std::vector<std::thread> th;
-	std::vector<int> ok(nthreads, 1);
-	for (int t = 0; t < nthreads; t++)
-		th.push_back(std::thread([&, t]() {
-			size_t a = size * t / nthreads, b = size * (t + 1) / nthreads;
-			while (a < b)
-			{
-				ssize_t r = pread(fd, slot.buf + a, std::min<size_t>(b - a, 16 << 20), a);
-				if (r <= 0) { ok[t] = 0; return; }
-				a += r;
-			}
-		}));
-	for (auto &t : th) t.join();
+	const bool ok = mcPreadAll(fd, slot.buf, size, nthreads);
 	close(fd);
-	for (int t = 0; t < nthreads; t++)
-		if (!ok[t]) { slot.error = "Failed to read " + fn; return false; }
+	if (!ok) { slot.error = "Failed to read " + fn; return false; }
 	memset(slot.buf + size, 0, 64);   // the EER decoder reads a few bytes beyond the last frame
 	slot.bytes = size;
 	return true;
@@ -514,7 +559,7 @@ void MotioncorrRunner::runFast(long int first, long int last, int rank)
 				const double t0 = mcNow();
 				if (s->is_eer) mcReadFile(fn_micrographs[imic], *s, read_streams);
 				else if (!CompressedMRCReader::isCompressedMRC(fn_micrographs[imic]))
-					mcReadFrames(fn_micrographs[imic], *s, first_frame_sum, last_frame_sum, std::max(2, n_threads));
+					mcReadFrames(fn_micrographs[imic], *s, first_frame_sum, last_frame_sum, std::max(2, n_threads), read_streams);
 				s->t_read = mcNow() - t0;
 				ready_q.push(s);
 			}

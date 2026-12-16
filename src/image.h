@@ -114,8 +114,9 @@ extern "C" {
 #ifdef TIFF_DEBUG
 		std::cout << "TiffInMemoryReadProc: read_size = " << read_size << " cur_pos = " << tiff_handle->pos << " buf_size = " << tiff_handle->size << std::endl;
 #endif
-		if (tiff_handle->pos + read_size >= tiff_handle->size)
-			REPORT_ERROR("TiffInMemoryReadProc: seeking beyond the end of the buffer.");
+		// A short read at the end of the buffer (libtiff reports the error)
+		if (tiff_handle->pos >= (toff_t)tiff_handle->size) return 0;
+		if (read_size > (tsize_t)(tiff_handle->size - tiff_handle->pos)) read_size = tiff_handle->size - tiff_handle->pos;
 
 		memcpy(buf, tiff_handle->buf + tiff_handle->pos, read_size);
 		tiff_handle->pos += read_size;
@@ -138,23 +139,18 @@ extern "C" {
 #ifdef TIFF_DEBUG
 		std::cout << "TiffInMemorySeekProc: offset = " << offset << " cur_pos = " << tiff_handle->pos << " buf_size = " << tiff_handle->size << std::endl;
 #endif
+		// Returns the new position, as lseek (this used to go to 0 for any SEEK_SET and to return 0)
+		toff_t pos;
 		switch (whence)
 		{
-			case SEEK_SET:
-				tiff_handle->pos = 0;
-				break;
-			case SEEK_CUR:
-				tiff_handle->pos += offset;
-				break;
-			case SEEK_END:
-				REPORT_ERROR("TIFFInMemorySeekProc: SEEK_END is not supported.");
-				// break; // intentional to suppress compiler warnings.
+			case SEEK_SET: pos = offset; break;
+			case SEEK_CUR: pos = tiff_handle->pos + offset; break;
+			case SEEK_END: pos = tiff_handle->size + offset; break;
+			default: return (toff_t)-1;
 		}
-
-		if (tiff_handle->pos >= tiff_handle->size)
-			REPORT_ERROR("TIFFInMemorySeekProc: seeking beyond the end of the buffer.");
-
-		return 0;
+		if (pos > (toff_t)tiff_handle->size) return (toff_t)-1;
+		tiff_handle->pos = pos;
+		return pos;
 	}
 
 	static int TiffInMemoryCloseProc(thandle_t handle)
