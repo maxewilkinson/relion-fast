@@ -61,6 +61,11 @@ if [ ! -d topaz/topaz ]; then
 else
 	echo "=== 2/5 Topaz checkout topaz/ exists"
 fi
+# Topaz 0.3.21 also needs h5py, which RELION's environment (with its older Topaz fork) does not include
+if ! conda-env/bin/python -c "import h5py" > /dev/null 2>&1; then
+	echo "=== 2/5 Adding h5py (needed by Topaz 0.3.21) to conda-env/ ..."
+	conda-env/bin/python -m pip install -q "h5py>=3.7.0" "numpy==$(conda-env/bin/python -c 'import numpy; print(numpy.__version__)')"
+fi
 
 # 3. CTFFIND 4.1.14 (Linux binary)
 if [ ! -x ctffind/bin/ctffind ]; then
