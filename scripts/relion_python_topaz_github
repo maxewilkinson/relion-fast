@@ -11,7 +11,9 @@
 # The checkout is put first on PYTHONPATH, so it is used even if another Topaz is installed in that environment.
 # Topaz's non-maximum suppression (95 % of the time of topaz extract) is replaced at run time by an equivalent
 # compiled version (relion_topaz_fast_nms.py next to this script; identical picks); RELION_TOPAZ_FAST_NMS=0 runs Topaz
-# unchanged. The first line on stderr says which Topaz was used (it ends up in the job's topaz log files).
+# unchanged. The average precision that topaz train computes on the test set after every epoch (95 s of a 114-s epoch
+# for 100 test micrographs: numpy's record-array sort) is replaced by an equivalent fast version
+# (relion_topaz_fast_ap.py; identical scores); RELION_TOPAZ_FAST_AP=0 switches it off. The first line on stderr says which Topaz was used (it ends up in the job's topaz log files).
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 ROOT=$(dirname "$HERE")
 TOPAZ_SRC=${RELION_TOPAZ_SRC:-$ROOT/topaz}
@@ -35,8 +37,14 @@ try:
     fast = relion_topaz_fast_nms.install()
 except Exception as e:
     print('relion_python_topaz_github: compiled non-maximum suppression not used (%s)' % e, file=sys.stderr)
+fast_ap = False
+try:
+    import relion_topaz_fast_ap
+    fast_ap = relion_topaz_fast_ap.install()
+except Exception as e:
+    print('relion_python_topaz_github: fast average precision not used (%s)' % e, file=sys.stderr)
 import topaz
 from topaz.main import main
-print('relion_python_topaz_github: Topaz %s from %s, %s non-maximum suppression' % (getattr(topaz, '__version__', '?'),
-      os.path.dirname(os.path.dirname(os.path.abspath(topaz.__file__))), 'compiled' if fast else 'original'), file=sys.stderr)
+print('relion_python_topaz_github: Topaz %s from %s, %s non-maximum suppression, %s average precision' % (getattr(topaz, '__version__', '?'),
+      os.path.dirname(os.path.dirname(os.path.abspath(topaz.__file__))), 'compiled' if fast else 'original', 'fast' if fast_ap else 'original'), file=sys.stderr)
 sys.exit(main())" "$@"

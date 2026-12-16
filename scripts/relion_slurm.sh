@@ -17,7 +17,7 @@
 # RELION fills in the partition ("auto" in the GUI: gpu or cpu from the job's options, gpushort,gpu or cpushort,cpu
 # for wall times up to 2 h), the number of GPUs (none for jobs that do not use GPUs with the options chosen: the
 # --gres line is then left out, because any --gres=gpu request, even of 0 GPUs, moves a job to the gpu partition on
-# this cluster), the SLURM array (motion correction, CTF estimation, picking, extraction; the line is left out for jobs that are not arrays), memory and wall time.
+# this cluster), the SLURM array (motion correction, CTF estimation, picking, extraction, polishing; the line is left out for jobs that are not arrays), memory and wall time.
 #
 # All MPI processes run on one node: MPI across nodes is not reliable on this cluster, and a node has up to
 # 8 GPUs and 128 cores. Several nodes are used through SLURM arrays instead.

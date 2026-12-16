@@ -603,6 +603,31 @@ Topaz scores depend slightly on the GPU model (cuDNN): the same micrographs pick
 scores differing by up to 0.008 and a few different picks near the threshold. On one GPU, the results are identical
 whatever the batching or array tasks.
 
+## Topaz training
+
+Profile of a training job (500 micrographs, 300 particles per micrograph, 8 workers, original Topaz v0.3.21, H200):
+after every epoch, `topaz train` scores all regions of the test micrographs (1.06 x 10^8 for 101 micrographs) and
+computes their average precision (`topaz.metrics.average_precision`), which sorts the (score, label) rows as a numpy
+record array. numpy sorts record arrays with a generic field-by-field comparison: 95 s of every 114-s epoch; the
+training steps took 17 s. `scripts/relion_topaz_fast_ap.py` (installed at run time by `relion_python_topaz_github`,
+like the compiled NMS) computes the same score from a plain float32 sort: Topaz merges equal scores into one bucket
+and counts positives exactly, so only the distinct scores and the positives per score matter. The score is identical
+(bit for bit: 21 synthetic cases with many ties, and the real test sets of a training run, 96 s -> 2 s per epoch);
+labels other than 0/1 or NaN scores use Topaz's function. `RELION_TOPAZ_FAST_AP=0` switches it off.
+
+Before Topaz starts, `relion_autopick` preprocesses the training micrographs (RELION's equivalent of topaz
+preprocess) and reads their pick files; this was done one micrograph at a time (and the pick files twice), and now
+uses `--topaz_workers` threads (identical preprocessed micrographs).
+
+| 500 training micrographs, 10 epochs, 8 CPUs, H200 NVL | before | now |
+|---|---|---|
+| RELION part (preprocessing, training lists) | 70 s | 11 s |
+| epoch (training steps + test set) | 114 s | 16.5 s |
+| whole job | 1374 s | 193 s |
+
+The remaining epoch time is Topaz's training loop (1000 minibatches of 256 regions); the test AUPRC of the trained
+models was the same within the run-to-run spread (the train/test split is random in every RELION run).
+
 # Bayesian polishing (relion_motion_refine)
 
 Changes to the standard program. With `--j 1` the output files are identical to RELION 5.0.1 (8 MRC and 6 STAR
