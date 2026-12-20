@@ -1660,6 +1660,27 @@ Note that due to a bug in a fltk library, you cannot import from directories tha
 
 	joboptions["node_type"] = JobOption("Node type:", job_nodetype_options, 0, "Select the type of Node this is.");
 	joboptions["optics_group_particles"] = JobOption("Rename optics group for particles:", (std::string)"", "Only for the import of a particles STAR file with a single, or no, optics groups defined: rename the optics group for the imported particles to this string.");
+
+	joboptions["do_cryosparc"] = JobOption("Import cryoSPARC particles?", false, "Set this to Yes to import particles from a cryoSPARC job. This writes a particles STAR file (particles.star) and makes symbolic links in the output directory to the cryoSPARC job directories with the particle images, which are not copied. \n \n \
+Orientations, offsets, classes, half-sets, CTF parameters, micrograph names and coordinates are converted, if they are in the .cs files.");
+	joboptions["fn_in_cs"] = JobOption("Particles .cs file:", (std::string)"", "cryoSPARC files (*.cs)", ".", "Select the .cs file with the particles in the directory of a cryoSPARC job, for example J45/J45_007_particles.cs (the last iteration of a refinement), J45/extracted_particles.cs or J45/J45_class_02_final_particles.cs. It may be outside this RELION project. \n \n \
+Keep the file in its cryoSPARC project: the particle images are found relative to it.");
+	joboptions["fn_cs_passthrough"] = JobOption("Passthrough .cs file (optional):", (std::string)"", "cryoSPARC files (*passthrough*.cs)", ".", "cryoSPARC writes the properties of the particles that a job did not change, such as their locations in the micrographs, to a separate 'passthrough' file. \n \n \
+Leave this empty to use the passthrough file with the same particles in the directory of the .cs file above. Multiple files can be separated by commas.");
+	joboptions["fn_cs_mics"] = JobOption("Assign to micrographs (optional):", LABEL_MICS_CPIPE, 1, "", "Micrographs STAR file (*.star)", "Leave this empty to keep the micrographs from cryoSPARC. \n \n \
+Alternatively, provide a STAR file with the same micrographs from this RELION project, for example corrected by RELION, to assign the particles to those. This is needed for re-extraction or Bayesian polishing. Micrographs are recognised by the name of the movie (without what cryoSPARC adds to it). Particles from micrographs that are not in the STAR file are left out. The optics groups get the names of those in this STAR file.");
+	joboptions["cs_flip_y"] = JobOption("Flip Y axis of coordinates?", job_cryosparc_flip_options, 0, "Whether the Y axis needs to be flipped depends on the micrographs to which the coordinates refer: \n \n \
+- the micrographs from cryoSPARC: No. \n \
+- micrographs that RELION corrected from TIFF movies (e.g. from a K3): Yes, because they are mirrored in Y relative to cryoSPARC's. (MotionCor2 is believed to behave like RELION, but this was not tested.) \n \
+- micrographs that RELION corrected from EER movies: No, because both programs read these in the same way. \n \n \
+'Automatic' looks for some of the particle images in the micrographs provided above, at both possible positions, and chooses the right one. Without such micrographs, it does not flip. If you choose Yes or No with micrographs, the same test is done and you get a warning if it disagrees. \n \n \
+This changes rlnCoordinateY only.");
+	joboptions["cs_measure_shifts"] = JobOption("Measure micrograph shifts?", true, "Motion correction in different programs places the same micrograph a few pixels apart (up to 20 pixels or more), e.g. because they align the movie frames to different reference frames. If set to Yes, the shift of each micrograph is measured by looking up some of its particle images in it, and the coordinates include it. This reads every micrograph once. \n \n \
+This only matters with micrographs above. Without it, re-extracted particles are off-centre by the shift of their micrograph, which hurts re-centring, refinement from the imported orientations and Bayesian polishing.");
+	joboptions["cs_for_reextraction"] = JobOption("Alignments for re-extraction?", false, "This only matters with micrographs above. \n \n \
+- No: the orientations, offsets and astigmatism fit the cryoSPARC images that this STAR file points to. Choose this if you will use these images, e.g. for 2D/3D classification or refinement. \n \
+- Yes: the orientations, offsets and astigmatism fit particles that are re-extracted from the micrographs above. If the Y axis is flipped, they are flipped too (the cryoSPARC images are then mirrored relative to the re-extracted ones), and the offsets include the sub-pixel parts of the micrograph shifts. Choose this if your next job is re-extraction and you want to re-centre the particles, keep their orientations or polish them. Do not refine the particles from this STAR file without re-extracting them.");
+	joboptions["cs_optics_group"] = JobOption("Optics group name (optional):", (std::string)"", "Leave this empty to use the names of the optics groups of the micrographs (if provided) or else the name of the cryoSPARC job. Exposure groups in cryoSPARC become separate optics groups. Note that re-extraction needs optics groups with the same names as those of the micrographs.");
 }
 
 // Generate the correct commands
@@ -1676,12 +1697,19 @@ bool RelionJob::getCommandsImportJob(std::string &outputname, std::vector<std::s
 	bool do_raw = joboptions["do_raw"].getBoolean();
 	bool do_other = joboptions["do_other"].getBoolean();
 
+	bool do_cryosparc = joboptions["do_cryosparc"].getBoolean();
+
 	if (do_raw && do_other)
 	{
 		error_message = "ERROR: you cannot import BOTH raw movies/micrographs AND other node types at the same time...";
 		return false;
 	}
-	if ((!do_raw) && (!do_other))
+	if (do_cryosparc && (do_raw || do_other))
+	{
+		error_message = "ERROR: you cannot import cryoSPARC particles AND something else at the same time. Please set the import options on the other tabs to No.";
+		return false;
+	}
+	if ((!do_raw) && (!do_other) && (!do_cryosparc))
 	{
 		error_message = "ERROR: nothing to do... ";
 		return false;
@@ -1828,6 +1856,52 @@ bool RelionJob::getCommandsImportJob(std::string &outputname, std::vector<std::s
 			{
 				command += " --do_other";
 			}
+		}
+	}
+
+	else if (do_cryosparc)
+	{
+		label += ".cryosparc";
+
+		fn_in = joboptions["fn_in_cs"].getString();
+		if (fn_in == "")
+		{
+			error_message = "ERROR: please select a cryoSPARC .cs file with particles.";
+			return false;
+		}
+
+		fn_out = "particles.star";
+		Node node(outputname + fn_out, LABEL_IMPORT_PARTS);
+		outputNodes.push_back(node);
+		command += " --do_cryosparc";
+
+		if (joboptions["fn_cs_passthrough"].getString() != "")
+			command += " --cs_passthrough \"" + joboptions["fn_cs_passthrough"].getString() + "\"";
+
+		if (joboptions["fn_cs_mics"].getString() != "")
+		{
+			Node node2(joboptions["fn_cs_mics"].getString(), joboptions["fn_cs_mics"].node_type);
+			inputNodes.push_back(node2);
+			command += " --cs_micrographs " + joboptions["fn_cs_mics"].getString();
+		}
+
+		const std::string flip_y = joboptions["cs_flip_y"].getString();
+		command += " --cs_flip_y " + (std::string)((flip_y == "Yes") ? "yes" : (flip_y == "No") ? "no" : "auto");
+		if (joboptions["fn_cs_mics"].getString() != "")
+		{
+			if (!joboptions["cs_measure_shifts"].getBoolean()) command += " --cs_no_shifts";
+			if (joboptions["cs_for_reextraction"].getBoolean()) command += " --cs_for_reextraction";
+		}
+
+		FileName optics_group = joboptions["cs_optics_group"].getString();
+		if (optics_group != "")
+		{
+			if (!optics_group.validateCharactersStrict())
+			{
+				error_message = "ERROR: an optics group name may contain only numbers, alphabets and hyphen(-).";
+				return false;
+			}
+			command += " --particles_optics_group_name \"" + optics_group + "\"";
 		}
 	}
 

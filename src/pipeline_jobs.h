@@ -106,6 +106,12 @@ static const std::vector<std::string> job_nodetype_options{
 	"Unfiltered half-map (unfil.mrc)"
 };
 
+static const std::vector<std::string> job_cryosparc_flip_options{
+	"Automatic",
+	"Yes",
+	"No"
+};
+
 static const std::vector<std::string> job_nodetype_options_tomo{
 	"Set of tomograms STAR file (.star)",
     "Set of tiltseries STAR file (.star)",

@@ -9,6 +9,9 @@ This branch adds two sets of optimised binaries; the standard binaries are not c
 It also adds GUI defaults per job type and one SLURM template for all jobs (see
 [Cluster set-up](#cluster-set-up-gui-defaults-and-slurm-submission)).
 
+The Import job can also import particles from cryoSPARC (see
+[Importing cryoSPARC particles](#importing-cryosparc-particles-import-job-relion_import---do_cryosparc)).
+
 `relion_refine_fast` and `relion_refine_fast_mpi` are drop-in replacements for `relion_refine` and
 `relion_refine_mpi`. They take the same command-line arguments, read and write the same files, and
 implement the same algorithm. The GPU expectation step has been redesigned around batched matrix
@@ -714,6 +717,129 @@ SLURM arrays (*Number of SLURM array tasks* on the Running tab, `--slurm_array`)
 on several nodes add up (each task has its own node's CPUs and file system bandwidth). The B-factors and the final
 shiny.star are computed from many small per-micrograph files, which are now read with 32 threads
 (`RELION_POLISH_META_THREADS`), in the same order as before.
+
+# Importing cryoSPARC particles (Import job, `relion_import --do_cryosparc`)
+
+The Import job has a tab *cryoSPARC* that imports particles from a cryoSPARC job directly. It replaces
+`csparc2star.py` from pyem plus the manual steps after it (`.mrc` stacks as `.mrc:mrcs`, a symbolic link to the
+cryoSPARC job directory), and the pipeline records where the particles came from. It is a separate code path: the other
+import modes are unchanged.
+
+```
+relion_import --do_cryosparc --i /path/to/CS-project/J282/J282_007_particles.cs --odir Import/job012/ --ofile particles.star
+    [--cs_micrographs MotionCorr/job002/corrected_micrographs.star]   # assign the particles to these micrographs
+    [--cs_flip_y auto|yes|no]          # default auto
+    [--cs_no_shifts]                   # do not measure the shifts between the micrographs
+    [--cs_for_reextraction]            # alignments for particles re-extracted from those micrographs
+    [--cs_passthrough J282/J282_passthrough_particles.cs]   # default: found in the same directory
+    [--cs_project /path/to/CS-project] # default: found above the .cs file
+    [--particles_optics_group_name name]
+```
+
+What it does:
+- Reads the `.cs` files (NumPy arrays) and the passthrough file with the same particles, joined by `uid`. It warns if
+  a later iteration of the same job exists.
+- Makes symbolic links `Import/jobNNN/J256 -> <project>/J256` for the job directories with the particle stacks (and
+  micrographs), so the images are not copied. `.mrc` stacks are referenced as `.mrc:mrcs`.
+- Orientations: cryoSPARC's rotation vectors become RELION's Euler angles as in pyem (identical to 7e-7). Offsets are
+  multiplied by the pixel size of the *alignment* (`alignments3D/psize_A`). pyem uses the pixel size of the images,
+  which is wrong when cryoSPARC aligned downsampled images, as in heterogeneous refinement. For a class of J302, the
+  map from the importer's offsets agrees with cryoSPARC's class volume to 9.3 A (FSC 0.5); with pyem's offsets, to 22 A.
+- Heterogeneous refinement: the most probable class, as `rlnClassNumber`. Also half-sets (`rlnRandomSubset`), the
+  picking score (`rlnAutopickFigureOfMerit`) and filament information (filaments are untested).
+- Alignments are taken from the main file if it has them, otherwise from the passthrough file (e.g. after reference-based
+  motion correction or extraction).
+- CTF: defocus, astigmatism angle and phase shift per particle; voltage, Cs (cryoSPARC's refined value), amplitude
+  contrast, beam tilt and trefoil per optics group. Every exposure group becomes an optics group.
+
+Checks: maps reconstructed by `relion_reconstruct` from imported particles agree with cryoSPARC's maps (K3: 27,800
+particles to 4.05 A; Falcon 4i EER: 12,500 particles to 3.64 A, FSC 0.5 against cryoSPARC's full map).
+
+## The Y axis: RELION and cryoSPARC
+
+Both programs keep the particle images, coordinates and orientations consistent with *their own* micrographs: no
+flip is needed as long as you use cryoSPARC's particle images or cryoSPARC's micrographs. A flip is only needed when the
+particles are assigned to micrographs from another program, and then only for some movie formats:
+
+| micrographs made from | by RELION's motion correction, compared with cryoSPARC's |
+|---|---|
+| TIFF movies (e.g. K3) | mirrored in Y: flip needed |
+| EER movies (Falcon 4/4i) | same orientation: no flip |
+| MRC movies | not tested |
+
+This was measured on the same movies corrected by both programs: micrograph against micrograph, and cryoSPARC's particle
+images looked up in the micrographs (correlation 0.9 at one position, 0.15 at the other). The two programs read the
+rows of TIFF images in opposite order, and EER files in the same order. MotionCor2 is known to behave like RELION for
+TIFF movies, but was not tested here.
+pyem flips by default (`y = 1 - center_y_frac`), which is right for TIFF movies corrected by RELION but wrong for EER
+movies and for cryoSPARC's own micrographs. Flipping never changes the hand of a map: the mirrored image of a
+projection is a projection of the same map from the opposite side.
+
+*Automatic* (the default) looks up particles of up to 12 micrographs in the new micrographs at both possible
+positions. It decides from that, and stops with an error if it cannot. *Yes* or *No* overrides this, with a warning if
+the test disagrees. Flipping changes only `rlnCoordinateY`, unless the alignments are for re-extraction (below).
+
+## Assigning the particles to other micrographs (`--cs_micrographs`)
+
+For example, to the same movies corrected by RELION, for re-extraction or Bayesian polishing:
+- Micrographs are matched by name, without cryoSPARC's UID prefix and suffixes such as `_patch_aligned_doseweighted`.
+  Particles of micrographs that are not in the STAR file are left out, with a warning.
+- The optics groups get the names of the micrographs' optics groups, which re-extraction needs, plus their MTF and
+  pixel sizes. If an optics group has several cryoSPARC exposure groups, they become `<name>-eg<N>`; re-extraction
+  cannot find those names, so give them all the same name with `--particles_optics_group_name` if needed.
+- **Micrograph shifts.** Motion correction in different programs places the same micrograph several pixels apart,
+  because they align the frames to different reference frames. With RELION's micrographs: K3 standard deviations 7 and 6
+  pixels, up to 28; EER 6 and 13 pixels, up to 45, the same for movies from the same position in the foil hole. The importer measures the shift of
+  every micrograph by looking up up to 8 of its cryoSPARC particle images in it (correlation at about 8 A), and trusts it
+  only if at least 2 particles alone agree within 3 pixels. The coordinates include the shift. This reads only the area
+  around these particles in MRC micrographs (whole micrographs in other formats), with 48 threads: 3 minutes for a
+  whole K3 data set (8,619 micrographs that were mostly not in the file cache, 491,000 particles; 2 micrographs could
+  not be measured). Without shifts, the import takes a few seconds. Micrographs where the particles are not found (with heavy drift, for
+  example) keep unshifted coordinates and are counted in the log. `--cs_no_shifts` skips this.
+
+  Effect, for re-extracted K3 particles (500 micrographs, orientations from cryoSPARC): without shifts their map reaches
+  10.3 A, with shifts 4.40 A (cryoSPARC's images 4.05 A). For EER particles from reference-based motion correction: 16.9
+  A without, 6.9 A with shifts (cryoSPARC's images 3.64 A). The particles of these stacks keep a scatter of about
+  1.5 pixels within each micrograph (their own motion), which a local refinement or polishing after re-extraction
+  absorbs. K3 particles from patch motion scatter by 0.5 pixel.
+- **Alignments for re-extraction** (`--cs_for_reextraction`). By default the orientations, offsets and astigmatism
+  describe the cryoSPARC images that the STAR file points to, so the particles can be classified or refined as they
+  are. With this option they describe particles that will be re-extracted from the new micrographs instead: if Y is
+  flipped, rot+180, 180-tilt, -psi, -originY, -defocus angle, -beam tilt Y, -trefoil sin term; and the offsets
+  include the sub-pixel parts of the micrograph shifts (RELION's extraction truncates coordinates, so they stay
+  integers). Re-extract with *re-center refined coordinates* if you want centred particles. Checked: mirrored cryoSPARC
+  images with flipped alignments give a map identical to the original one (FSC 1.00 at all resolutions); with the
+  astigmatism not flipped it drops from 4.7 to 7.0 A. Re-extraction then puts K3 particles within 0.6 pixel (standard
+  deviation per micrograph) of where cryoSPARC's images say they are.
+
+## Aberrations
+
+cryoSPARC's beam tilt (`ctf/tilt_A`) and trefoil (`ctf/trefoil_A`) become `rlnBeamTiltX/Y` and `rlnOddZernike`:
+
+    rlnBeamTilt (mrad) = -tilt_A / (Cs in A) * 1000
+    rlnOddZernike[5] (Z(3,3), cos 3phi) = 2 pi lambda^2 / 3 * trefoil_A[0]
+    rlnOddZernike[2] (Z(-3,3), sin 3phi) = 2 pi lambda^2 / 3 * trefoil_A[1]
+
+There is no documentation of cryoSPARC's conventions, so these were found by fitting the aberrations with RELION's
+CTF refinement for imported particles without them, against cryoSPARC's half maps:
+- 513,000 EER particles in one exposure group (J202): RELION's tilt times Cs is (-1412, 1760) A, cryoSPARC's tilt_A
+  (1353, -1786) A; RELION's trefoil terms 0.303 and 0.098, the conversion gives 0.334 and 0.139.
+- 66 exposure groups of the same data, each fitted by both programs: RELION's terms correlate with cryoSPARC's (beam
+  tilt r = -0.83 and -0.84, trefoil +0.92 and +0.73), with slopes that are consistent with these conversions given the
+  noise of both fits.
+- K3 (J282, 200,000 particles): beam tilt Y within 2%, X within 18%.
+
+Note the sign: pyem converts the beam tilt with the opposite sign (and leaves trefoil out).
+
+Not transferred, with a warning:
+- Tetrafoil (`ctf/tetra_A`): RELION's 4th-order fits of single exposure groups are too noisy to compare.
+- Anisotropic magnification (`ctf/anisomag`): RELION finds hardly any anisotropy (0.07%) in K3 particles for which
+  cryoSPARC reports 0.45%, and in the 66 EER exposure groups its values are 5 times smaller than cryoSPARC's and do
+  not correlate with them (|r| < 0.25).
+- `ctf/shift_A` (at most 0.05 A in these data).
+Fit these with RELION's CTF refinement if they matter at your resolution.
+
+Not tested: `.cs` files in cryoSPARC's newer compressed format (the importer stops with an error), filaments, MRC movies.
 
 # Cluster set-up (GUI defaults and SLURM submission)
 

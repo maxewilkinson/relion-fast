@@ -495,7 +495,7 @@ void JobWindow::initialise(int my_job_type, bool _is_tomo)
 
 void JobWindow::initialiseImportWindow()
 {
-	setupTabs(2);
+	setupTabs(3);
 
 	tab1->begin();
 	tab1->label("Movies/mics");
@@ -549,6 +549,33 @@ void JobWindow::initialiseImportWindow()
 	guientries["do_other"].cb_menu_i(); // make default active
 
 	tab2->end();
+
+	tab3->begin();
+	tab3->label("cryoSPARC");
+	resetHeight();
+
+	group3 = new Fl_Group(WCOL0,  MENUHEIGHT, 550, 600-MENUHEIGHT, "");
+	group3->end();
+	place("do_cryosparc", TOGGLE_DEACTIVATE, group3, false);
+	group3->begin();
+	// Add a little spacer
+	current_y += STEPY/2;
+	place("fn_in_cs");
+	place("fn_cs_passthrough");
+	// Add a little spacer
+	current_y += STEPY/2;
+	place("fn_cs_mics");
+	place("cs_flip_y");
+	place("cs_measure_shifts");
+	place("cs_for_reextraction");
+	// Add a little spacer
+	current_y += STEPY/2;
+	place("cs_optics_group");
+	group3->end();
+
+	guientries["do_cryosparc"].cb_menu_i(); // make default active
+
+	tab3->end();
 
 	// Always deactivate the queue option
 	guientries["do_queue"].deactivate_option = TOGGLE_ALWAYS_DEACTIVATE;

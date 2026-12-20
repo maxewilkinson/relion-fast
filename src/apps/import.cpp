@@ -22,12 +22,14 @@
 #include <src/jaz/single_particle/obs_model.h>
 #include <src/image.h>
 #include <src/metadata_table.h>
+#include <src/cryosparc_import.h>
 
 class import_parameters
 {
 	public:
    	FileName fn_in, fn_odir, fn_out, fn_mtf;
-	bool do_write_types, do_continue, do_movies, do_micrographs, do_coordinates, do_halfmaps, do_particles, do_other;
+	bool do_write_types, do_continue, do_movies, do_micrographs, do_coordinates, do_halfmaps, do_particles, do_other, do_cryosparc;
+	CryosparcImporter cryosparc;
    	FileName optics_group_name, node_type, particles_optics_group_name;
    	RFLOAT kV, Cs, Q0, beamtilt_x, beamtilt_y, pixel_size;
     long int do_at_most;
@@ -68,9 +70,23 @@ class import_parameters
 		do_continue = parser.checkOption("--continue", "Continue and old run, add more files to the same import directory");
         do_at_most = textToInteger(parser.getOption("--do_at_most", "Add at most this many new movies or micrographs", "-1"));
 
+		int cs_section = parser.addSection("Specific options for cryoSPARC particles");
+		do_cryosparc = parser.checkOption("--do_cryosparc", "Import particles from a cryoSPARC .cs file (--i)");
+		cryosparc.fn_passthrough = parser.getOption("--cs_passthrough", "Passthrough .cs file(s) (default: find it in the same directory)", "");
+		cryosparc.fn_mics = parser.getOption("--cs_micrographs", "Assign the particles to the micrographs with the same names in this STAR file, e.g. corrected by RELION", "");
+		std::string flip_y = parser.getOption("--cs_flip_y", "Flip the Y axis of the coordinates: auto (look for the particles in the micrographs of --cs_micrographs), yes or no", "auto");
+		cryosparc.do_measure_shifts = !parser.checkOption("--cs_no_shifts", "Do not measure the shifts of the micrographs of --cs_micrographs relative to cryoSPARC's (this reads every micrograph). The coordinates can then be off by several pixels.");
+		cryosparc.do_reextract = parser.checkOption("--cs_for_reextraction", "Make orientations, offsets and CTF parameters describe particles that are re-extracted from the micrographs of --cs_micrographs (flipped in Y if needed, plus the sub-pixel parts of the shifts), instead of the cryoSPARC images");
+		cryosparc.fn_project = parser.getOption("--cs_project", "cryoSPARC project directory (default: find it above the .cs file)", "");
+
 		// Check for errors in the command-line option
 		if (parser.checkForErrors())
 			REPORT_ERROR("Errors encountered on the command line (see above), exiting...");
+
+		if (flip_y == "auto") cryosparc.flip_mode = CryosparcImporter::FLIP_AUTO;
+		else if (flip_y == "yes") cryosparc.flip_mode = CryosparcImporter::FLIP_YES;
+		else if (flip_y == "no") cryosparc.flip_mode = CryosparcImporter::FLIP_NO;
+		else REPORT_ERROR("--cs_flip_y must be auto, yes or no.");
 
 		if (pixel_size <= 0)
 			REPORT_ERROR("Pixel size must be positive!");
@@ -93,9 +109,10 @@ class import_parameters
 		if (do_micrographs) nr_count++;
 		if (do_coordinates) nr_count++;
 		if (do_other || do_halfmaps || do_particles) nr_count++;
+		if (do_cryosparc) nr_count++;
 		if (nr_count != 1)
 		{
-			REPORT_ERROR("ERROR: you can only use only one, and at least one, of the options --do_movies, --do_micrographs, --do_coordinates, --do_halfmaps or --do_other");
+			REPORT_ERROR("ERROR: you can only use only one, and at least one, of the options --do_movies, --do_micrographs, --do_coordinates, --do_halfmaps, --do_particles, --do_cryosparc or --do_other");
 		}
 
 		std::cout << " importing..." << std::endl;
@@ -253,6 +270,14 @@ class import_parameters
 
 			fh << fn_suffix2 << "*.mrc" << std::endl;
 			fh.close();
+		}
+		else if (do_cryosparc)
+		{
+			cryosparc.fn_cs = fn_in;
+			cryosparc.fn_odir = fn_odir;
+			cryosparc.fn_out = fn_out;
+			cryosparc.optics_group_name = particles_optics_group_name;
+			cryosparc.run();
 		}
 		else if (do_particles)
 		{
